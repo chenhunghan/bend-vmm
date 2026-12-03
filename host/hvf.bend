@@ -184,6 +184,23 @@ def Hvf.log_put(tokens: U32, last_hi: U32, last_lo: U32, dropped: U32) -> IO(U32
   import "./hvf.c"
   import "./hvf.js"
 
+# 1 the first time this exact text comes in the run (it is kept), 0 after.
+def Hvf.log_once(msg: String) -> IO(U32):
+  import "./hvf.c"
+  import "./hvf.js"
+
+def Hvf.log_new.pick(once: Bool, msg: String) -> IO(U32):
+  match once:
+    case True{}:
+      Hvf.log_once(msg)
+    case False{}:
+      IO.pure(U32, 1)
+
+# Whether a VMM message is new this run: 1, or 0 for a repeat of a
+# once-a-run message (Lg.Gate.once), which stays silent.
+def Hvf.log_new(+msg: String) -> IO(U32):
+  Hvf.log_new.pick(Lg.Gate.once(msg), msg)
+
 def Hvf.log_gate.put(o: Lg.GateOut) -> IO(U32):
   match o:
     case Lg.GateOut{Lg.Gate{t, U.U64{h, l}, d}, v}:

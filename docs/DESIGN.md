@@ -220,7 +220,7 @@ floor (`Csum.small`, `Tcp.small`).
   when an idle one closes). Also in Bend: what a close does
   (Flush.close: now, linger, or reset past the most lingering), the
   descriptor budget (src/net/fds.bend), the stderr log gate
-  (src/vmm/loggate.bend), the control and vsock clients' deadline and the
+  (src/vmm/loggate.bend, with the messages printed once a run: Gate.once), the control and vsock clients' deadline and the
   vsock CONNECT line (src/vmm/clients.bend), --forward specs (Fwd in
   src/vmm/cli.bend), the share quota (src/fs/quota.bend) and the console
   log's rotation (src/dev/conlog.bend). So are the share's names

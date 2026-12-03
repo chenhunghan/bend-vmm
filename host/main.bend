@@ -77,6 +77,17 @@ def log_gated(drop: Bool, +g: U32, msg: String) -> IO(Unit):
     case False{}:
       log_err(Bool.pick(String, U32.is_eq(g, 1), "", "[vmm] (" ++ U32.show((g - 1 : U32)) ++ " messages dropped)\n") ++ "[vmm] " ++ msg)
 
+# A VMM message from the machine: silent when it repeats a once-a-run
+# message (Hvf.log_new), else through the gate.
+def log_vm(repeat: Bool, msg: String) -> IO(Unit):
+  match repeat:
+    case True{}:
+      IO.pure(Unit, Unit{})
+    case False{}:
+      do IO<Unit>:
+        +g : U32 <- H.Hvf.log_gate()
+        log_gated(U32.is_zero(g), g, msg)
+
 # "WxH" or "WxH,headless" as a display (src/vmm/cli.bend).
 def display_of(spec: String) -> Maybe<&2, T.Display>:
   Cli.Cli.display(spec)
@@ -220,10 +231,10 @@ def irq_route(m: Maybe<&2, U32>, +intid: U32) -> IO(U32):
         boot_regs(c, e, x)
         IO.spawn(Unit, vcpu_loop(c, mc, done))
         interp(cpu, mc, done, A, next)
-    case V.VmLog{msg, next}:
+    case V.VmLog{+msg, next}:
       do IO<A>:
-        +g : U32 <- H.Hvf.log_gate()
-        log_gated(U32.is_zero(g), g, msg)
+        new : U32 <- H.Hvf.log_new(msg)
+        log_vm(U32.is_zero(new), msg)
         interp(cpu, mc, done, A, next)
     case V.VmDiskRead{d, off, n, k}:
       do IO<A>:

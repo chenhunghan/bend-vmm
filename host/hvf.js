@@ -160,6 +160,7 @@ io_eff(CID(Hvf.flash), () => 0);
 io_eff(CID(Hvf.out_flush), () => 0);
 io_eff(CID(Hvf.log_state), () => ({ $: CID(Nil) }));
 io_eff(CID(Hvf.log_put), () => 0);
+io_eff(CID(Hvf.log_once), () => 1);
 io_eff(CID(Hvf.nofile), () => ({ $: CID(Nil) }));
 io_eff(CID(Hvf.set_nofile), () => 1024);
 io_eff(CID(Hvf.tcp_close_facts), () => ({ $: CID(Nil) }));
