@@ -2500,6 +2500,35 @@ Term hvf_log_put_run(Env e, Term* f, IoWork* w) {
   return (Term)0;
 }
 
+// The texts of the once-a-run messages already printed (src/vmm/loggate.bend's
+// Gate.once picks them); a reset re-executes, so the set lasts one VM run.
+#define HVF_LOG_ONCE_MAX 256
+static char*           hvf_lonce[HVF_LOG_ONCE_MAX];
+static int             hvf_lonce_n;
+static pthread_mutex_t hvf_lonce_mu = PTHREAD_MUTEX_INITIALIZER;
+
+// Hvf.log_once(msg) -> U32: 1 the first time msg comes (it is kept), 0 after.
+// Past HVF_LOG_ONCE_MAX texts every new one answers 1: printed, not kept.
+Term hvf_log_once_run(Env e, Term* f, IoWork* w) {
+  u64   n;
+  char* msg   = io_cstr(e, f[0], &n);
+  u32   first = 1;
+  pthread_mutex_lock(&hvf_lonce_mu);
+  for (int i = 0; i < hvf_lonce_n; i++) {
+    if (strcmp(hvf_lonce[i], msg) == 0) {
+      first = 0;
+      break;
+    }
+  }
+  if (first && hvf_lonce_n < HVF_LOG_ONCE_MAX) {
+    hvf_lonce[hvf_lonce_n++] = msg;
+    msg                      = NULL;
+  }
+  pthread_mutex_unlock(&hvf_lonce_mu);
+  free(msg);
+  return (Term)first;
+}
+
 // Hvf.out_flush() -> U32: writes the queued console output now, so a
 // message on stderr after it keeps its place in a merged log.
 Term hvf_out_flush_run(Env e, Term* f, IoWork* w) {
@@ -8022,6 +8051,9 @@ static void __attribute__((constructor)) hvf_use(void) {
 #endif
 #ifdef CID(Hvf.log_put)
   io_eff(CID(Hvf.log_put), hvf_log_put_run);
+#endif
+#ifdef CID(Hvf.log_once)
+  io_eff(CID(Hvf.log_once), hvf_log_once_run);
 #endif
 #ifdef CID(Hvf.disk_status)
   io_eff(CID(Hvf.disk_status), hvf_disk_status_run);

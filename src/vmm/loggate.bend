@@ -38,3 +38,10 @@ def Gate.wire(+ws: +List<U32>) -> Gate:
 
 def Gate.now(+ws: +List<U32>) -> U.U64:
   U.U64{Maybe.default(&2, U32, List.get(&2, U32, ws, 4n), 0), Maybe.default(&2, U32, List.get(&2, U32, ws, 5n), 0)}
+
+# Whether a message is printed only the first time its exact text comes in a
+# VM run (the host keeps the texts seen: Hvf.log_once). Linux writes the
+# same unhandled debug registers (OSLAR_EL1, OSDLR_EL1) on every CPU and
+# every idle entry: the first line names the register, repeats add nothing.
+def Gate.once(msg: String) -> Bool:
+  String.starts_with(msg, "sysreg: ")
