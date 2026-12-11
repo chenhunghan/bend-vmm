@@ -5092,7 +5092,44 @@ static int hvf_ram_chunk(const uint8_t* p, size_t n) {
 
 static int hvf_punch(int fd, off_t off, off_t len);
 
-// Guest RAM at `at`: all-zero 64 KiB chunks skipped (the file stays sparse)
+// A new snapshot has no old RAM to overwrite. Probe residency in 64 KiB
+// chunks as before, but leave holes for individual zero 4 KiB guest pages
+// inside mixed chunks too. Batch adjacent data up to 1 MiB per syscall.
+// This path is also used for the first hibernation of a VM.
+static int hvf_put_fresh_ram(int fd, off_t at) {
+  static const uint8_t zero[4096];
+  uint64_t start = 0;
+  size_t len = 0;
+  for (uint64_t o = 0; o < hvf_ram_size; o += 65536) {
+    size_t n = hvf_ram_size - o < 65536 ? (size_t)(hvf_ram_size - o) : 65536;
+    int empty = hvf_ram_chunk(hvf_ram + o, n) == HVF_EMPTY;
+    for (size_t i = 0; i < n; i += sizeof zero) {
+      size_t k = n - i < sizeof zero ? n - i : sizeof zero;
+      if (!empty && memcmp(hvf_ram + o + i, zero, k) != 0) {
+        if (!len) {
+          start = o + i;
+        }
+        len += k;
+        if (len < 1048576) {
+          continue;
+        }
+      }
+      if (len && pwrite(fd, hvf_ram + start, len, at + (off_t)start) != (ssize_t)len) {
+        return -1;
+      }
+      len = 0;
+      if (empty) {
+        break;
+      }
+    }
+  }
+  if (len && pwrite(fd, hvf_ram + start, len, at + (off_t)start) != (ssize_t)len) {
+    return -1;
+  }
+  return ftruncate(fd, at + (off_t)hvf_ram_size);
+}
+
+// Incremental guest RAM at `at`: all-zero 64 KiB chunks skipped (the file stays sparse)
 // and never-used ones unread (hvf_ram_chunk). A snapshot that began as the
 // base's clone (hvf_commit_cloned) with RAM at the same offset writes only
 // the chunks written since the base: unchanged ones keep the clone's
@@ -5101,17 +5138,20 @@ static int hvf_punch(int fd, off_t off, off_t len);
 static int hvf_put_ram(int fd, off_t at) {
   static const uint8_t zero[65536];
   int inc = hvf_commit_cloned && hvf_base_fd >= 0 && (uint64_t)at == hvf_base_off;
-  if (hvf_commit_cloned && !inc && ftruncate(fd, at) != 0) {
-    return -1;
+  if (!inc) {
+    if (hvf_commit_cloned && ftruncate(fd, at) != 0) {
+      return -1;
+    }
+    return hvf_put_fresh_ram(fd, at);
   }
   for (uint64_t o = 0; o < hvf_ram_size; o += sizeof zero) {
     size_t n = hvf_ram_size - o < sizeof zero ? (size_t)(hvf_ram_size - o) : sizeof zero;
     int    s = hvf_ram_chunk(hvf_ram + o, n);
-    if (s == HVF_SAME && inc) {
+    if (s == HVF_SAME) {
       continue;
     }
     if (s == HVF_EMPTY || memcmp(hvf_ram + o, zero, n) == 0) {
-      if (inc && hvf_punch(fd, at + (off_t)o, (off_t)n) != 0 && pwrite(fd, zero, n, at + (off_t)o) != (ssize_t)n) {
+      if (hvf_punch(fd, at + (off_t)o, (off_t)n) != 0 && pwrite(fd, zero, n, at + (off_t)o) != (ssize_t)n) {
         return -1;
       }
       continue;

@@ -4,10 +4,11 @@
 usage: snapshot-test.py VMM DIR [SLOW]      (DIR: a fresh, empty directory;
                                             short: it holds a control socket)
 
-A VM folder's 1 GiB guest writes 300 MiB into tmpfs, snapshot s1; then 20
-MiB more, snapshot s2. Restoring s2 gives back both files, s1 only the first
-(checksums made in the guest). After s1 guest RAM maps it (Snapf.rebase):
-on macOS the VMM's physical footprint drops below a quarter, and s2, a
+A 1 GiB guest writes a 128 MiB pattern of mixed zero and random pages
+and 300 MiB of random data to tmpfs before snapshot s1. It writes another
+20 MiB before s2. Restoring each snapshot verifies the original checksums
+and the presence of the extra file only in s2. The guest RAM maps s1
+after the first snapshot (Snapf.rebase). On macOS the VMM's physical footprint drops below a quarter, and s2, a
 clone of s1 with only what changed written (APFS shares the rest), holds
 under 100 MiB of its own (`bend-vmm snapshots`). A snapshot of a restored
 VM works the same way.
@@ -77,12 +78,23 @@ cli("create", V, "--mem", "1024", "--kernel", guest[0], "--initrd", guest[1], "-
 v = Vm(["run", V])
 check("boot", v.wait("~ #", 60))
 time.sleep(2)
-v.run("mkdir -p /t; mount -t tmpfs none /t; dd if=/dev/urandom of=/t/a bs=1048576 count=300 2>/dev/null; md5sum /t/a > /t/a.md5")
+# Fully write 128 MiB of mixed chunks before the dense file. Each 64 KiB
+# has one nonzero page. A writer testing only entire chunks stores it all.
+v.run("mkdir -p /t; mount -t tmpfs none /t; "
+      "dd if=/dev/urandom of=/t/p bs=4096 count=1 2>/dev/null; "
+      "dd if=/dev/zero bs=4096 count=15 2>/dev/null >> /t/p")
+v.run("for i in 1 2 3 4 5 6 7 8 9 10 11; do cat /t/p /t/p > /t/tmp && mv /t/tmp /t/p; done; "
+      "echo PATTERN-$(wc -c < /t/p)X")
+check("mixed pages written", re.search(rb"PATTERN-\s*134217728X", v.out) is not None)
+v.run("dd if=/dev/urandom of=/t/a bs=1048576 count=300 2>/dev/null; md5sum /t/a /t/p > /t/a.md5")
 before = phys(v.p.pid) if mac else 0
 o1 = cli("snapshot", "s1", "--vm", V)
 check("snapshot s1", o1.startswith("saved s1"), o1)
 time.sleep(1)
 if mac:
+    # Check before a clone starts sharing the allocated blocks of s1.
+    size = mem_mib(cli("snapshots", "--vm", V), "s1")
+    check("s1 skips zero pages in mixed chunks (%.0f MiB)" % size, 300 <= size < 480, size)
     after = phys(v.p.pid)
     check("after a snapshot, RAM is the file's (footprint %.0f -> %.0f MiB)" % (before, after), 0 < after < before / 4, (before, after))
 v.run("dd if=/dev/urandom of=/t/b bs=1048576 count=20 2>/dev/null; md5sum /t/b > /t/b.md5")
@@ -101,7 +113,7 @@ for name, want in (("s2", ["/t/a: OK", "/t/b: OK"]), ("s1", ["/t/a: OK"])):
     out = r.out.decode(errors="replace")
     files = re.findall(r"^FILES-(.*)X", out, re.M)
     has = files[-1].split("-") if files else []
-    check("restore %s: its files and checksums" % name, all(w in out for w in want) and "FAILED" not in out
+    check("restore %s: its files and checksums" % name, all(w in out for w in want + ["/t/p: OK"]) and "FAILED" not in out
           and ("b" in has) == (name == "s2") and "a" in has and "c" not in has, out[-400:])
     o3 = cli("snapshot", "r" + name, "--vm", V)
     check("snapshot of the VM restored from %s" % name, o3.startswith("saved r" + name), o3)
