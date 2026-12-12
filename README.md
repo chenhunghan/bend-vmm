@@ -162,19 +162,28 @@ of its own next to PATH and renamed over it, so a failed write keeps what
 PATH held, and a restored VM may snapshot over the file it came from. TCP
 connections through the NAT do not survive a restore.
 
-`hibernate PATH` is for a VM that sits idle: it pauses the VM and leaves it
-paused (`status json` says `"hibernated":true` beside `"state":"paused"`
-until it resumes; `bend-vmm status` says hibernated), writes its RAM to a file at PATH as a snapshot would (no disk
-copies), and maps guest RAM from that file, so the VM's memory leaves the
-host (a 1 GiB guest holding 300 MiB: 400 -> 5 MiB of physical footprint on
-macOS, in 0.25 s). The file is removed at once: RAM keeps it open, its
-space comes back at the next snapshot or hibernate or when the VM exits,
-and a crash leaves nothing behind. `resume` continues the VM where it was
-(its connections, shares and forwards with it); the pages it touches come
-back from the file. The next `hibernate` writes only what changed since
-(0.13 s for 20 MiB): macOS clones the last file (APFS) and writes the
-changed chunks; Linux writes the pages that changed into the same file in
-place (found in /proc/self/pagemap), on any file system, ext4 included. The file is not a snapshot: nothing restores from it.
+`hibernate PATH` pauses an idle VM and leaves it paused. Until resume,
+`status json` reports `"hibernated":true` beside `"state":"paused"` and
+`bend-vmm status` says hibernated. The VMM writes guest RAM to a private
+file, maps it and immediately unlinks it. The open mapping retains the
+allocated space until replacement or VM exit. No disk copies are needed.
+`resume` continues the VM with its connections, shares and forwards.
+Pages come back from the file as the guest touches them.
+
+The private file starts with `BVMHIB01` and places RAM at a fixed 64 KiB
+offset. The running VMM keeps device state, so changes to its encoded
+size cannot move RAM between sleeps. Only regular snapshots can be
+restored. On macOS, when APFS can clone the last hibernation file, the
+VMM writes only changed ranges. Linux updates the file in place using
+/proc/self/pagemap to find changed pages.
+
+In a local macOS arm64 test with vk8s b85fc49, two vCPUs and 2 GiB of
+RAM, the old layout (4c07f9d) allocated 869.6, 2,051.4 and 2,012.7 MiB
+across three sleeps. The fixed layout allocated 866.4, 914.2 and
+933.3 MiB. These are allocated blocks on the unlinked file from
+`proc_pidfdinfo`, excluding visible cluster files. Both runs preserved
+pod identities and restart counts across every wake. The host measured
+each sleep three seconds after the pause command returned.
 
 Discard (TRIM): a writable disk offers virtio-blk DISCARD, so what the guest
 frees (`fstrim`, `mount -o discard`, `blkdiscard`) goes back to the host: the

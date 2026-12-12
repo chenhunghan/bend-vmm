@@ -315,6 +315,14 @@ def Snapf.agrees(l: Layout, +base: U.U64) -> Bool:
 def Snapf.rebase() -> Bool:
   True{}
 
+# A private hibernation file only backs the paused VM's RAM. Keep
+# the offset fixed across sleeps so an incremental clone remains usable
+# when the encoded machine state changes size. The first page carries
+# "BVMHIB01" to reject snapshot restores, even for guest-chosen bytes.
+# 64 KiB also aligns the mapping on hosts with 64 KiB pages.
+def Snapf.hibernate() -> +List<Piece>:
+  [PBytes{U.U64.zero(), [66, 86, 77, 72, 73, 66, 48, 49]}, PRam{U.U64{0, 65536}}]
+
 # Where a plan puts guest RAM (none when it has none).
 def Snapf.ram_at(ps: +List<Piece>) -> Maybe<&2, U.U64>:
   match ps:

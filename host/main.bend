@@ -882,16 +882,14 @@ def hibernate.unlink(ok: Bool, +path: String, +rc: U32) -> IO(U32):
     case False{}:
       IO.pure(U32, rc)
 
-# A new hibernate file (when the last one could not be updated in place,
-# Hvf.hib_update): the machine and RAM written to path as a snapshot is
-# written, without disk copies (the disks go on with the VM: the file is no
-# snapshot to restore), and guest RAM maps it from then on. Answers 0 or an
-# errno.
-@unsafe def hibernate.write(+m: M.Machine, +path: String) -> IO(U32):
+# The paused VM keeps its machine state in memory. Keep snap_save's
+# rendezvous with the vCPU threads but skip encoding the machine and
+# writing device state to the private RAM file.
+@unsafe def hibernate.write(+path: String) -> IO(U32):
   do IO<U32>:
     +tmp : String = Sf.Snapf.tmp(path)
-    +sizes : +List<U32> <- H.Hvf.snap_save(Snap.Snap.encode(m))
-    +plan : Maybe<&2, +List<Sf.Piece>> = Sf.Snapf.plan_of(Sf.Snapf.sizes(sizes))
+    _ : +List<U32> <- H.Hvf.snap_save([])
+    +plan : Maybe<&2, +List<Sf.Piece>> = Some{Sf.Snapf.hibernate()}
     +wrote : U32 <- snap.commit(tmp, plan)
     +placed : U32 <- snap.place(U32.is_zero(wrote), wrote, tmp, path)
     +mapped : U32 <- Bool.pick(IO(U32), U32.is_zero(placed), snap.rebase.at(path, Sf.Snapf.plan_ram(plan), True{}), IO.pure(U32, placed))
@@ -909,7 +907,7 @@ def hibernate.unlink(ok: Bool, +path: String, +rc: U32) -> IO(U32):
     _ : U32 <- pause_vm()
     +m : M.Machine <- take(mc)
     +up : U32 <- H.Hvf.hib_update()
-    +rc : U32 <- Bool.pick(IO(U32), U32.is_zero(up), IO.pure(U32, 0), hibernate.write(m, path))
+    +rc : U32 <- Bool.pick(IO(U32), U32.is_zero(up), IO.pure(U32, 0), hibernate.write(path))
     _ : U32 <- H.Hvf.hib_mark(Bool.pick(U32, U32.is_zero(rc), 1, 0))
     put(mc, m)
     return rc
