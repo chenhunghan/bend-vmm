@@ -157,6 +157,27 @@ pushing. Bend compiles the program as one state machine, so a change far
 from the hot path can still move exit latency
 (docs/DESIGN.md, "Less C").
 
+## Pack read caching, 2026-12-12
+
+`Access.pack_flags` requests uncached reads for a pack's read-only,
+shared, regular files. macOS uses `F_NOCACHE` on the open descriptor.
+On Linux with glibc 2.26+ the read requests
+[`RWF_DONTCACHE`](https://man7.org/linux/man-pages/man2/preadv2.2.html).
+A rejected hint falls back to buffered reads for the life of that slot's
+open file. This leaves pre-existing Linux cache entries alone. Disk,
+qcow2 backing and shared-folder access flags are unchanged.
+
+A macOS arm64 probe used the native pack open, read and close effects
+on fresh 2 MiB files, without a VM. Each read moved 128 KiB into 32
+adjacent guest buffers. Four runs per mode alternated order in pairs.
+All bytes matched. `mincore` reported zero resident bytes before each
+run, then 2 MiB with ordinary reads and zero with uncached reads.
+Median CPU time rose from 340 to 459 microseconds and elapsed time
+from 648 to 953 microseconds. The tradeoff can be larger on repeated
+reads. File residency measures reclaimable file cache separately from
+the VMM's physical footprint. This probe cannot establish whole-cluster
+savings. `scripts/disk-iov-test.py` simulates the Linux hint and fallback.
+
 ## Migration ledger (C_TO_BEND.md)
 
 Every effect host/hvf.c registers, as of 2026-11-15 (139; regenerate the

@@ -235,7 +235,7 @@ def irq_route(m: Maybe<&2, U32>, +intid: U32) -> IO(U32):
         interp(cpu, mc, done, A, next)
     case V.VmPackOpen{slot, key, path, k}:
       do IO<A>:
-        ws : +List<U32> <- H.Hvf.pack_open(slot, key, path, Acc.Access.flags(Acc.Backing{}))
+        ws : +List<U32> <- H.Hvf.pack_open(slot, key, path, Acc.Access.pack_flags())
         interp(cpu, mc, done, A, k(ws))
     case V.VmPackRead{slot, key, +off, iovs, k}:
       do IO<A>:
@@ -962,7 +962,7 @@ def balloon_reply(has: Bool, info: Maybe<&2, Bl.Bal>) -> String:
       IO.pure(String, x)
     case V.VmPackOpen{slot, key, path, k}:
       do IO<String>:
-        ws : +List<U32> <- H.Hvf.pack_open(slot, key, path, Acc.Access.flags(Acc.Backing{}))
+        ws : +List<U32> <- H.Hvf.pack_open(slot, key, path, Acc.Access.pack_flags())
         pack_check.run(k(ws))
     case _:
       IO.pure(String, "the pack's check asked for something else")

@@ -2907,10 +2907,33 @@ static inline ssize_t hvf_iov_transfer(int fd, int out, struct iovec* v, int cou
   return out ? pwritev(fd, v, count, off) : preadv(fd, v, count, off);
 }
 
+#if defined(__linux__) && defined(__GLIBC__) && defined(__USE_GNU) && !defined(HVF_PREADV2)
+#if __GLIBC_PREREQ(2, 26)
+#define HVF_PREADV2 preadv2
+#endif
+#endif
+
+// Linux 6.14+ can avoid retaining pages brought in by this read while
+// leaving existing cached pages alone. Keep the hint per open file so
+// older kernels and filesystems pay for at most one rejected request.
+static inline ssize_t hvf_file_transfer(int fd, int out, struct iovec* v, int count, off_t off, int* hint) {
+#ifdef HVF_PREADV2
+  if (hint && *hint && !out && off >= 0) {
+    // RWF_DONTCACHE from linux/fs.h. Older libc headers omit the name.
+    ssize_t k = HVF_PREADV2(fd, v, count, off, 0x80);
+    if (k >= 0 || (errno != EOPNOTSUPP && errno != ENOSYS && errno != EINVAL && errno != EPERM)) return k;
+    *hint = 0;
+  }
+#else
+  (void)hint;
+#endif
+  return hvf_iov_transfer(fd, out, v, count, off);
+}
+
 // Moves bytes between fd at off and the pieces, in order: out writes them to
 // fd, else reads fd into them, stopping at the end of the file (fill: zeros
 // the rest). The count moved; -1 (errno set) when nothing could be.
-static int64_t hvf_iov_io(int fd, int out, off_t off, uint8_t** hva, u64* len, int n, int fill) {
+static int64_t hvf_iov_io(int fd, int out, off_t off, uint8_t** hva, u64* len, int n, int fill, int* hint) {
   int64_t done = 0, skip = 0;
   int     eof  = 0;
   // several pieces (a request of many segments) go in one call; what it
@@ -2926,7 +2949,7 @@ static int64_t hvf_iov_io(int fd, int out, off_t off, uint8_t** hva, u64* len, i
     }
     ssize_t k;
     do {
-      k = hvf_iov_transfer(fd, out, v, count, off);
+      k = hvf_file_transfer(fd, out, v, count, off, hint);
     } while (k < 0 && errno == EINTR);
     if (k >= 0 && (u64)k == total) {
       if (!out) hvf_iov_wrote(v, count, k);
@@ -2942,8 +2965,8 @@ static int64_t hvf_iov_io(int fd, int out, off_t off, uint8_t** hva, u64* len, i
       done += (int64_t)got;
     }
     while (!eof && got < len[i]) {
-      ssize_t k = out ? pwrite(fd, hva[i] + got, len[i] - got, off + (off_t)done)
-                      : pread(fd, hva[i] + got, len[i] - got, off + (off_t)done);
+      struct iovec piece = {hva[i] + got, len[i] - got};
+      ssize_t k = hvf_file_transfer(fd, out, &piece, 1, off + (off_t)done, hint);
       if (k < 0 && errno == EINTR) {
         continue;
       }
@@ -2972,7 +2995,7 @@ static int64_t hvf_iov_io(int fd, int out, off_t off, uint8_t** hva, u64* len, i
 #define HVF_PACK_SLOTS 64
 static struct {
   uint32_t key;
-  int      fd;
+  int      fd, hint;
 } hvf_pack[HVF_PACK_SLOTS];
 
 static void hvf_pack_drop(u32 slot) {
@@ -2987,6 +3010,7 @@ static void hvf_pack_drop(u32 slot) {
 // hi, lo, size hi, lo, mtime hi, lo, mtime ns], or [errno]. As --disk :ro
 // (src/disk/access.bend's flags): a shared lock that a writer's refuses, and
 // with flag 4 a regular file only (never blocks on a FIFO: O_NONBLOCK).
+// Flag 8 requests uncached reads when supported by the host.
 Term hvf_pack_open_run(Env e, Term* f, IoWork* w) {
   u32   slot = (u32)f[0], key = (u32)f[1], flags = (u32)f[3];
   u64   n;
@@ -3016,6 +3040,10 @@ Term hvf_pack_open_run(Env e, Term* f, IoWork* w) {
   }
   hvf_pack[slot].key = key;
   hvf_pack[slot].fd  = fd;
+  hvf_pack[slot].hint = (flags & 8) != 0;
+#ifdef __APPLE__
+  if (hvf_pack[slot].hint) (void)fcntl(fd, F_NOCACHE, 1);
+#endif
 #ifdef __APPLE__
   uint64_t ms = (uint64_t)st.st_mtimespec.tv_sec, mn = (uint64_t)st.st_mtimespec.tv_nsec;
 #else
@@ -3042,7 +3070,7 @@ Term hvf_pack_read_run(Env e, Term* f, IoWork* w) {
   char* b = io_cbuf(e, f[4], &nb, CID(Con));
   int   n = hvf_iovs(b, nb, hva, len, HVF_MAX_IOVS);
   free(b);
-  int64_t k = n < 0 ? -1 : hvf_iov_io(hvf_pack[slot].fd, 0, (off_t)hvf_u64(f[2], f[3]), hva, len, n, 0);
+  int64_t k = n < 0 ? -1 : hvf_iov_io(hvf_pack[slot].fd, 0, (off_t)hvf_u64(f[2], f[3]), hva, len, n, 0, &hvf_pack[slot].hint);
   return (Term)(k < 0 || k >= 0xFFFFFFFEll ? 0xFFFFFFFEu : (uint32_t)k);
 }
 
@@ -4891,7 +4919,7 @@ Term hvf_fs_run(Env e, Term* f, IoWork* w) {
     } else {
       struct stat b0, b1;
       int         acc = op == 14 && hvf_share_quota_b[sh] && fstat(fd, &b0) == 0;
-      int64_t     k   = hvf_iov_io(fd, op == 14, (off_t)a, hva, len, n, 0);
+      int64_t     k   = hvf_iov_io(fd, op == 14, (off_t)a, hva, len, n, 0, NULL);
       if (acc && fstat(fd, &b1) == 0) {
         hvf_share_add(sh, (int64_t)b1.st_size - (int64_t)b0.st_size);
       }

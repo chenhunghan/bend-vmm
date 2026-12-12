@@ -45,3 +45,8 @@ law access.spec_suffixes:
 # :nocache adds 8 to the open flags.
 law access.flags_nocache:
   {A.Access.flags_of(A.Writer{}, True{}) == 10 : U32}
+
+# Proposed: pack files retain the regular-file check and shared read
+# access, and request the same cache policy as a :ro:nocache disk.
+law access.pack_flags:
+  {A.Access.pack_flags() == 13 : U32}

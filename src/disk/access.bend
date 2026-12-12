@@ -106,3 +106,8 @@ def Access.suffixes(+s: String) -> String:
 # The open flags for a use, with 8 for :nocache.
 def Access.flags_of(u: Use, +nocache: Bool) -> U32:
   (Access.flags(u) .|. Bool.pick(U32, nocache, 8, 0) : U32)
+
+# Pack slots hold immutable regular files under shared locks. The guest
+# caches their data on its loop devices, so request uncached host reads.
+def Access.pack_flags() -> U32:
+  Access.flags_of(Backing{}, True{})

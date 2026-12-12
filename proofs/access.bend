@@ -40,3 +40,6 @@ def L.access.spec_suffixes():
 
 def L.access.flags_nocache():
   {==}
+
+def L.access.pack_flags():
+  {==}
