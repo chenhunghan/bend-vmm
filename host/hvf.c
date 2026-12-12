@@ -2871,13 +2871,46 @@ static int hvf_iovs(const char* b, u64 nb, uint8_t** hva, u64* len, int max) {
 }
 #define HVF_MAX_IOVS 1024
 
+// Join only consecutive pieces in transfer order. The validated RAM
+// ranges may overlap, repeat or run backwards. Keep those separate so
+// a short transfer still describes the same prefix of the guest request.
+static inline int hvf_iov_append(struct iovec* v, int count, uint8_t* addr, u64 len) {
+  if (count && (uintptr_t)v[count - 1].iov_base + v[count - 1].iov_len == (uintptr_t)addr) {
+    v[count - 1].iov_len += len;
+    return count;
+  }
+  v[count].iov_base = addr;
+  v[count].iov_len = len;
+  return count + 1;
+}
+
+// Mark only bytes actually written into RAM, after the read. An error
+// or EOF writes nothing. Settling must not consume marks before the IO.
+static inline void hvf_iov_wrote(const struct iovec* v, int count, ssize_t bytes) {
+#ifdef __APPLE__
+  for (int i = 0; i < count && bytes > 0; i++) {
+    size_t n = v[i].iov_len < (size_t)bytes ? v[i].iov_len : (size_t)bytes;
+    hvf_wrote(v[i].iov_base, n);
+    bytes -= (ssize_t)n;
+  }
+#else
+  (void)v;
+  (void)count;
+  (void)bytes;
+#endif
+}
+
+static inline ssize_t hvf_iov_transfer(int fd, int out, struct iovec* v, int count, off_t off) {
+  if (count == 1) {
+    return out ? pwrite(fd, v->iov_base, v->iov_len, off) : pread(fd, v->iov_base, v->iov_len, off);
+  }
+  return out ? pwritev(fd, v, count, off) : preadv(fd, v, count, off);
+}
+
 // Moves bytes between fd at off and the pieces, in order: out writes them to
 // fd, else reads fd into them, stopping at the end of the file (fill: zeros
 // the rest). The count moved; -1 (errno set) when nothing could be.
 static int64_t hvf_iov_io(int fd, int out, off_t off, uint8_t** hva, u64* len, int n, int fill) {
-  for (int i = 0; i < n && !out; i++) {
-    hvf_wrote(hva[i], len[i]);
-  }
   int64_t done = 0, skip = 0;
   int     eof  = 0;
   // several pieces (a request of many segments) go in one call; what it
@@ -2886,16 +2919,17 @@ static int64_t hvf_iov_io(int fd, int out, off_t off, uint8_t** hva, u64* len, i
   if (n > 1) {
     struct iovec v[HVF_MAX_IOVS];
     u64          total = 0;
+    int          count = 0;
     for (int i = 0; i < n; i++) {
-      v[i].iov_base = hva[i];
-      v[i].iov_len  = len[i];
+      count = hvf_iov_append(v, count, hva[i], len[i]);
       total += len[i];
     }
     ssize_t k;
     do {
-      k = out ? pwritev(fd, v, n, off) : preadv(fd, v, n, off);
+      k = hvf_iov_transfer(fd, out, v, count, off);
     } while (k < 0 && errno == EINTR);
     if (k >= 0 && (u64)k == total) {
+      if (!out) hvf_iov_wrote(v, count, k);
       return k;
     }
     skip = k > 0 ? k : 0;
@@ -2926,6 +2960,7 @@ static int64_t hvf_iov_io(int fd, int out, off_t off, uint8_t** hva, u64* len, i
     if (fill && got < len[i]) {
       memset(hva[i] + got, 0, len[i] - got);
     }
+    if (!out) hvf_wrote(hva[i], fill ? len[i] : got);
   }
   return done;
 }
@@ -3045,16 +3080,14 @@ Term hvf_disk_copy_run(Env e, Term* f, IoWork* w) {
   free(b);
   ssize_t k   = -1;
   int     err = fd < 0 ? EBADF : EINVAL;
-  for (int i = 0; i < n && !out; i++) {
-    hvf_wrote(hva[i], len[i]);
-  }
   if (fd >= 0 && n >= 0) {
     struct iovec v[HVF_MAX_IOVS];
     u64          want = 0, cap = hvf_short_cap(), cap0 = cap, mis = (u64)off;
+    int          count = 0;
     for (int i = 0; i < n; i++) {
-      v[i].iov_base = hva[i];
-      v[i].iov_len  = len[i] < cap ? len[i] : cap;
-      cap -= v[i].iov_len;
+      u64 take = len[i] < cap ? len[i] : cap;
+      count = hvf_iov_append(v, count, hva[i], take);
+      cap -= take;
       want += len[i];
       mis |= (u64)(uintptr_t)hva[i] | len[i];
     }
@@ -3066,13 +3099,14 @@ Term hvf_disk_copy_run(Env e, Term* f, IoWork* w) {
     errno   = EINVAL;
     if (dfd >= 0 && cap0 != 0) {
       do {
-        k = out ? pwritev(dfd, v, n, off) : preadv(dfd, v, n, off);
+        k = hvf_iov_transfer(dfd, out, v, count, off);
       } while (k < 0 && errno == EINTR);
     }
     if (k < 0 && errno == EINVAL) {
-      k = cap0 == 0 && (errno = EINTR) ? -1 : out ? pwritev(fd, v, n, off) : preadv(fd, v, n, off);
+      k = cap0 == 0 && (errno = EINTR) ? -1 : hvf_iov_transfer(fd, out, v, count, off);
     }
     err = errno;
+    if (!out) hvf_iov_wrote(v, count, k);
     if (k >= 0 && (u64)k == want) {
       return (Term)0;
     }
