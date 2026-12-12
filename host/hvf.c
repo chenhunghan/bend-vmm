@@ -5027,138 +5027,103 @@ static int hvf_pread_all(int fd, void* p, size_t n, off_t at) {
   return 0;
 }
 
-// What a 64 KiB chunk of guest RAM holds, without reading it: HVF_SAME, the
-// base snapshot's bytes still (RAM maps one, hvf_base_fd, and no page of the
-// chunk was written since); HVF_EMPTY, pages that never held data (fresh
-// anonymous memory: never touched, or released by the balloon); else
-// HVF_DATA (read it to know). Reading a never-touched chunk on macOS would
-// allocate it (macOS has no shared zero page for anonymous memory: a
-// snapshot of a 4 GiB guest grew the VMM from 297 MiB to 4.3 GiB).
+// Query up to 64 KiB at once, but keep the result for each host page.
+// HVF_SAME still maps the base file. HVF_EMPTY is untouched anonymous
+// memory (including balloon returns). Reading such a page on macOS
+// would allocate it. On a failed probe, inspect the bytes instead.
 enum { HVF_SAME, HVF_EMPTY, HVF_DATA };
+#ifndef __APPLE__
+static int hvf_pagemap = -2;
+#endif
+static void hvf_ram_chunk(const uint8_t* p, size_t n, size_t pg, uint8_t state[16]) {
+  size_t k = (n + pg - 1) / pg; // 4 KiB or larger host pages
+  memset(state, HVF_DATA, k);
 #ifdef __APPLE__
-// mincore: every anonymous page reports MINCORE_ANONYMOUS, and any other bit
-// with it (resident, paged out, modified, copied) means it holds data; a
-// page of the base file not yet copied on write reports no
-// MINCORE_ANONYMOUS
-static int hvf_ram_chunk(const uint8_t* p, size_t n) {
-  static char v[65536 / 4096];
-  size_t      pg = (size_t)getpagesize(), k = (n + pg - 1) / pg;
-  if (k > sizeof v || mincore((void*)p, n, v) != 0) {
-    return HVF_DATA;
+  char v[16];
+  if (mincore((void*)p, n, v) != 0) {
+    return;
   }
-  int fresh = 0, base = 0;
   for (size_t i = 0; i < k; i++) {
     unsigned char f = (unsigned char)v[i];
     if (!(f & MINCORE_ANONYMOUS)) {
-      base++;
-    } else if (f & ~MINCORE_ANONYMOUS & 0xff) {
-      return HVF_DATA;
-    } else {
-      fresh++;
+      if (hvf_base_fd >= 0) state[i] = HVF_SAME;
+    } else if (f == MINCORE_ANONYMOUS) {
+      state[i] = HVF_EMPTY;
     }
   }
-  if (base == (int)k) {
-    return hvf_base_fd >= 0 ? HVF_SAME : HVF_DATA;
-  }
-  return base == 0 ? HVF_EMPTY : HVF_DATA;
-}
 #else
-// /proc/self/pagemap: a page of the base file not written since is
-// present as a file page, or not present (and not swapped); a written one is
-// anonymous (present without the file bit, or swapped). Memory that maps no
-// base: untouched pages read as the shared zero page, at no cost.
-static int hvf_pagemap = -2;
-static int hvf_ram_chunk(const uint8_t* p, size_t n) {
-  uint64_t e[64];
-  size_t   pg = (size_t)getpagesize(), k = (n + pg - 1) / pg;
+  // A page written since mapping the base is anonymous (present
+  // without the file bit, or swapped). Fresh RAM reads as shared zeros.
+  uint64_t e[16];
   if (hvf_base_fd < 0) {
-    return HVF_DATA;
+    return;
   }
   if (hvf_pagemap == -2) {
     hvf_pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
   }
-  if (hvf_pagemap < 0 || k > 64 || pread(hvf_pagemap, e, k * 8, (off_t)((uintptr_t)p / pg * 8)) != (ssize_t)(k * 8)) {
-    return HVF_DATA;
+  if (hvf_pagemap < 0 || pread(hvf_pagemap, e, k * 8, (off_t)((uintptr_t)p / pg * 8)) != (ssize_t)(k * 8)) {
+    return;
   }
   for (size_t i = 0; i < k; i++) {
     int present = (int)(e[i] >> 63 & 1), swapped = (int)(e[i] >> 62 & 1), file = (int)(e[i] >> 61 & 1);
-    if (swapped || (present && !file)) {
-      return HVF_DATA;
-    }
+    if (!swapped && (!present || file)) state[i] = HVF_SAME;
   }
-  return HVF_SAME;
-}
 #endif
+}
 
 static int hvf_punch(int fd, off_t off, off_t len);
 
-// A new snapshot has no old RAM to overwrite. Probe residency in 64 KiB
-// chunks as before, but leave holes for individual zero 4 KiB guest pages
-// inside mixed chunks too. Batch adjacent data up to 1 MiB per syscall.
-// This path is also used for the first hibernation of a VM.
-static int hvf_put_fresh_ram(int fd, off_t at) {
-  static const uint8_t zero[4096];
-  uint64_t start = 0;
-  size_t len = 0;
-  for (uint64_t o = 0; o < hvf_ram_size; o += 65536) {
-    size_t n = hvf_ram_size - o < 65536 ? (size_t)(hvf_ram_size - o) : 65536;
-    int empty = hvf_ram_chunk(hvf_ram + o, n) == HVF_EMPTY;
-    for (size_t i = 0; i < n; i += sizeof zero) {
-      size_t k = n - i < sizeof zero ? n - i : sizeof zero;
-      if (!empty && memcmp(hvf_ram + o + i, zero, k) != 0) {
-        if (!len) {
-          start = o + i;
-        }
-        len += k;
-        if (len < 1048576) {
-          continue;
-        }
-      }
-      if (len && pwrite(fd, hvf_ram + start, len, at + (off_t)start) != (ssize_t)len) {
-        return -1;
-      }
-      len = 0;
-      if (empty) {
-        break;
-      }
-    }
-  }
-  if (len && pwrite(fd, hvf_ram + start, len, at + (off_t)start) != (ssize_t)len) {
-    return -1;
-  }
-  return ftruncate(fd, at + (off_t)hvf_ram_size);
-}
-
-// Incremental guest RAM at `at`: all-zero 64 KiB chunks skipped (the file stays sparse)
-// and never-used ones unread (hvf_ram_chunk). A snapshot that began as the
-// base's clone (hvf_commit_cloned) with RAM at the same offset writes only
-// the chunks written since the base: unchanged ones keep the clone's
-// blocks (shared with the base on APFS, btrfs, XFS), emptied ones become
-// holes. A clone whose RAM lies elsewhere is cut at `at` and written whole.
+// Only a clone with the same layout can retain unchanged pages. In
+// a fresh file a zero range is already a hole. In a clone it must
+// replace any old bytes, even on filesystems without hole punching.
 static int hvf_put_ram(int fd, off_t at) {
   static const uint8_t zero[65536];
   int inc = hvf_commit_cloned && hvf_base_fd >= 0 && (uint64_t)at == hvf_base_off;
-  if (!inc) {
-    if (hvf_commit_cloned && ftruncate(fd, at) != 0) {
-      return -1;
-    }
-    return hvf_put_fresh_ram(fd, at);
+  if (!inc && hvf_commit_cloned && ftruncate(fd, at) != 0) {
+    return -1;
   }
+  size_t pg = (size_t)getpagesize();
+  if (pg < 4096) {
+    errno = EINVAL;
+    return -1;
+  }
+  uint64_t start = 0;
+  size_t len = 0;
   for (uint64_t o = 0; o < hvf_ram_size; o += sizeof zero) {
     size_t n = hvf_ram_size - o < sizeof zero ? (size_t)(hvf_ram_size - o) : sizeof zero;
-    int    s = hvf_ram_chunk(hvf_ram + o, n);
-    if (s == HVF_SAME) {
-      continue;
-    }
-    if (s == HVF_EMPTY || memcmp(hvf_ram + o, zero, n) == 0) {
-      if (hvf_punch(fd, at + (off_t)o, (off_t)n) != 0 && pwrite(fd, zero, n, at + (off_t)o) != (ssize_t)n) {
+    uint8_t state[16];
+    hvf_ram_chunk(hvf_ram + o, n, pg, state);
+    for (size_t i = 0; i < n;) {
+      // Fresh files can skip individual 4 KiB zeros at no syscall
+      // cost. For clones, group adjacent pages to batch hole punches.
+      uint8_t kind = state[i / pg];
+      size_t k = inc ? pg : 4096;
+      while (inc && k < n - i && state[(i + k) / pg] == kind) {
+        k += pg;
+      }
+      if (k > n - i) k = n - i;
+      int skip = inc && kind == HVF_SAME;
+      int empty = kind == HVF_EMPTY || (!skip && memcmp(hvf_ram + o + i, zero, k) == 0);
+      if (!skip && !empty) {
+        if (!len) start = o + i;
+        len += k;
+      }
+      // Batch adjacent writes, but never span an unchanged page.
+      if (len && (skip || empty || len >= 1048576)) {
+        if (hvf_pwrite_all(fd, hvf_ram + start, len, at + (off_t)start) != 0) {
+          return -1;
+        }
+        len = 0;
+      }
+      if (inc && empty && hvf_punch(fd, at + (off_t)(o + i), (off_t)k) != 0 &&
+          hvf_pwrite_all(fd, zero, k, at + (off_t)(o + i)) != 0) {
         return -1;
       }
-      continue;
+      i += k;
     }
-    if (pwrite(fd, hvf_ram + o, n, at + (off_t)o) != (ssize_t)n) {
-      return -1;
-    }
+  }
+  if (len && hvf_pwrite_all(fd, hvf_ram + start, len, at + (off_t)start) != 0) {
+    return -1;
   }
   return ftruncate(fd, at + (off_t)hvf_ram_size);
 }
