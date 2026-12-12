@@ -262,6 +262,9 @@ typedef struct {
   _Atomic int     state;    // 0 idle, 1 a request waits, 2 its answer is ready
   _Atomic int     parked;   // the Bend side sleeps on the pipe for the answer
   _Atomic int     sleeping; // the vCPU thread sleeps on cv for a request
+  int             save_pending; // snapshot notification under mu
+  int             slow_run;     // previous OP_RUN parked for a long answer (Bend side)
+  uint64_t        posted_ns;    // request timestamp (Bend side)
   int             op;
   uint64_t        a, b;
   uint32_t        out[20];  // the answer, in words
@@ -1483,7 +1486,8 @@ static void hvf_gate(HvfCpu* c) {
     pthread_mutex_unlock(&hvf_gate_mu);
     hvf_service(c);
     pthread_mutex_lock(&hvf_gate_mu);
-    if (hvf_paused) {
+    // A snapshot can arrive between service and retaking the gate.
+    if (hvf_paused && c->saved_gen == hvf_save_gen) {
       pthread_cond_wait(&hvf_gate_cv, &hvf_gate_mu);
     }
   }
@@ -1740,8 +1744,8 @@ static void hvf_do(HvfCpu* c, int cpu) {
       }
       int r = vmb_vcpu_create(c, cpu);
       if (r == 0) {
-        c->created = 1;
         pthread_mutex_lock(&hvf_gate_mu);
+        c->created = 1;
         c->saved_gen = hvf_save_gen;
         pthread_mutex_unlock(&hvf_gate_mu);
         hvf_restore_cpu(c, cpu);
@@ -1798,33 +1802,35 @@ static uint64_t hvf_ns(void) {
 static void* hvf_thread(void* arg) {
   int     cpu = (int)(intptr_t)arg;
   HvfCpu* c   = &hvf_cpus[cpu];
+  int spin = 1;
   for (;;) {
-    uint64_t until = hvf_ns() + HVF_SPIN_NS;
+    uint64_t until = spin ? hvf_ns() + HVF_SPIN_NS : 0;
     while (atomic_load(&c->state) != 1) {
-      if (hvf_ns() < until) {
+      if (spin && hvf_ns() < until) {
         hvf_relax();
         continue;
       }
-      // idle: answer snapshot requests, then sleep until a request
-      hvf_service(c);
+      // Requests publish state before checking sleeping. Snapshot
+      // notifications persist under mu even if they precede the wait.
       pthread_mutex_lock(&c->mu);
       atomic_store(&c->sleeping, 1);
-      if (atomic_load(&c->state) != 1) {
-        struct timespec t;
-        clock_gettime(CLOCK_REALTIME, &t);
-        t.tv_nsec += 20000000;
-        if (t.tv_nsec >= 1000000000) {
-          t.tv_sec++;
-          t.tv_nsec -= 1000000000;
-        }
-        pthread_cond_timedwait(&c->cv, &c->mu, &t);
+      while (atomic_load(&c->state) != 1 && !c->save_pending) {
+        pthread_cond_wait(&c->cv, &c->mu);
       }
       atomic_store(&c->sleeping, 0);
+      int save = c->save_pending;
+      c->save_pending = 0;
       pthread_mutex_unlock(&c->mu);
+      if (save) {
+        hvf_service(c);
+      }
     }
     hvf_do(c, cpu);
     atomic_store(&c->state, 2);
-    if (atomic_load(&c->parked)) {
+    // A parked event loop needs a pipe wakeup. Skip the worker's
+    // spin while the OS schedules the reader.
+    spin = !atomic_load(&c->parked);
+    if (!spin) {
       char b = 1;
       (void)!write(c->pipe[1], &b, 1);
     }
@@ -2135,6 +2141,9 @@ static Term hvf_vcpu_more(Env e, IoWork* w) {
     // a stale wakeup from an earlier answer taken by spinning
     return io_wait_on(w, c->pipe[0], POLLIN, 0, hvf_vcpu_more);
   }
+  if (c->op == OP_RUN) {
+    c->slow_run = hvf_ns() - c->posted_ns >= 5 * HVF_SPIN_NS;
+  }
   atomic_store(&c->parked, 0);
   atomic_store(&c->state, 0);
   return hvf_words(e, c->out, c->nout);
@@ -2169,8 +2178,16 @@ Term hvf_vcpu_run(Env e, Term* f, IoWork* w) {
     pthread_cond_signal(&c->cv);
     pthread_mutex_unlock(&c->mu);
   }
-  // spin for a quick answer; else sleep on the pipe
-  uint64_t until = hvf_ns() + HVF_SPIN_NS;
+  // A guest spending hundreds of microseconds in OP_RUN is unlikely
+  // to return during a spin. Park immediately after a long run. A quick
+  // answer restores spinning for the next MMIO burst. Register operations
+  // always use the fast path and do not change the run history.
+  c->posted_ns = hvf_ns();
+  uint64_t until = c->posted_ns + HVF_SPIN_NS;
+  if (c->op == OP_RUN && c->slow_run) {
+    until = c->posted_ns;
+    c->slow_run = 0;
+  }
   while (hvf_ns() < until) {
     if (atomic_load(&c->state) == 2) {
       atomic_store(&c->state, 0);
@@ -5175,6 +5192,7 @@ Term hvf_snap_save_run(Env e, Term* f, IoWork* w) {
   for (int i = 0; i < HVF_MAX_CPUS; i++) {
     if (hvf_cpus[i].live) {
       pthread_mutex_lock(&hvf_cpus[i].mu);
+      hvf_cpus[i].save_pending = 1;
       pthread_cond_signal(&hvf_cpus[i].cv);
       pthread_mutex_unlock(&hvf_cpus[i].mu);
     }
