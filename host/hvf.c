@@ -24,6 +24,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <signal.h>
 #include <sys/time.h>
 #ifdef __APPLE__
@@ -7420,7 +7421,7 @@ Term hvf_disk_zero_keep_run(Env e, Term* f, IoWork* w) {
 
 // Hvf.ram_release(iovs) -> U32: lets go of the host memory behind pieces of
 // guest RAM (virtio-balloon free page reporting; src/virtio/balloon.bend
-// hands whole 16 KiB blocks; the whole host pages inside each go). The
+// hands whole 16 KiB blocks; release whole host pages in their union). The
 // guest does not touch a range while it reports it. On macOS the range is
 // unmapped from the guest, replaced by fresh anonymous pages and mapped
 // again: its memory leaves the process at once and the guest reads zeros
@@ -7461,6 +7462,53 @@ static void hvf_ram_drop(uint8_t* a, uint64_t n) {
 }
 #endif
 
+// A single validated report owns all its ranges until the queue is
+// acknowledged. Join them before rounding inward to host pages. Four
+// 16 KiB pieces can cover a 64 KiB host page, and adjacent pages need
+// just one unmap/remap on macOS. Never carry pieces across reports.
+typedef struct {
+  uintptr_t start, end;
+} HvfFreeRange;
+
+static int hvf_free_order(const void* x, const void* y) {
+  uintptr_t a = ((const HvfFreeRange*)x)->start;
+  uintptr_t b = ((const HvfFreeRange*)y)->start;
+  return (a > b) - (a < b);
+}
+
+static void hvf_ram_drop_batch(uint8_t** hva, const u64* len, int n, uintptr_t pg) {
+  HvfFreeRange ranges[HVF_MAX_IOVS];
+  int sorted = 1;
+  for (int i = 0; i < n; i++) {
+    uintptr_t a = (uintptr_t)hva[i];
+    ranges[i] = (HvfFreeRange){a, a + len[i]};
+    if (i && a < ranges[i - 1].start) {
+      sorted = 0;
+    }
+  }
+  if (!sorted) {
+    qsort(ranges, n, sizeof *ranges, hvf_free_order);
+  }
+  for (int i = 0; i < n;) {
+    uintptr_t a = ranges[i].start, e = ranges[i].end;
+    i++;
+    while (i < n && ranges[i].start <= e) {
+      if (ranges[i].end > e) {
+        e = ranges[i].end;
+      }
+      i++;
+    }
+    a = (a + pg - 1) & ~(pg - 1);
+    e &= ~(pg - 1);
+    if (a < e) {
+      if (hvf_trace & 16) {
+        fprintf(stderr, "[trace] balloon release %p +%llu\n", (void*)a, (unsigned long long)(e - a));
+      }
+      hvf_ram_drop((uint8_t*)a, (uint64_t)(e - a));
+    }
+  }
+}
+
 Term hvf_ram_release_run(Env e, Term* f, IoWork* w) {
   static uint8_t* hva[HVF_MAX_IOVS];
   static u64      len[HVF_MAX_IOVS];
@@ -7468,18 +7516,8 @@ Term hvf_ram_release_run(Env e, Term* f, IoWork* w) {
   char*           b = io_cbuf(e, f[0], &nb, CID(Con));
   int             n = hvf_iovs(b, nb, hva, len, HVF_MAX_IOVS);
   free(b);
-  // Bend hands whole 16 KiB blocks (Balloon.align): whole pages on a 4 or
-  // 16 KiB host. The whole host pages inside each piece are released (a 64
-  // KiB-page host: none of a 16 KiB block)
-  uintptr_t pg = (uintptr_t)getpagesize();
-  for (int i = 0; i < n; i++) {
-    uintptr_t a = ((uintptr_t)hva[i] + pg - 1) & ~(pg - 1), e = ((uintptr_t)hva[i] + len[i]) & ~(pg - 1);
-    if (hvf_trace & 16) {
-      fprintf(stderr, "[trace] balloon release %p +%llu\n", (void*)hva[i], (unsigned long long)len[i]);
-    }
-    if (a < e) {
-      hvf_ram_drop((uint8_t*)a, (uint64_t)(e - a));
-    }
+  if (n > 0) {
+    hvf_ram_drop_batch(hva, len, n, (uintptr_t)getpagesize());
   }
   return (Term)(n < 0 ? HVF_ERR : 0);
 }
