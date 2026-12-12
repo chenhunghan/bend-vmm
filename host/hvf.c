@@ -5055,6 +5055,8 @@ static int hvf_pwrite_all(int fd, const void* p, size_t n, off_t at) {
   const uint8_t* b = p;
   while (n) {
     ssize_t k = pwrite(fd, b, n, at);
+    if (k < 0 && errno == EINTR) continue;
+    if (k == 0) errno = EIO;
     if (k <= 0) {
       return -1;
     }
@@ -5125,11 +5127,60 @@ static void hvf_ram_chunk(const uint8_t* p, size_t n, size_t pg, uint8_t state[1
 
 static int hvf_punch(int fd, off_t off, off_t len);
 
-// Only a clone with the same layout can retain unchanged pages. In
-// a fresh file a zero range is already a hole. In a clone it must
-// replace any old bytes, even on filesystems without hole punching.
-static int hvf_put_ram(int fd, off_t at) {
+// Keep only a run's coordinates. The paused guest's RAM supplies the
+// data. A run of discarded pages may have no physical RAM behind it,
+// so a failed hole punch must use a separate zero buffer.
+typedef struct {
+  uint64_t start;
+  size_t len;
+  int empty;
+} HvfRamRun;
+
+static int hvf_ram_flush(int fd, off_t at, HvfRamRun* run) {
   static const uint8_t zero[65536];
+  size_t len = run->len;
+  if (!len) return 0;
+  run->len = 0;
+  at += (off_t)run->start;
+  if (!run->empty) {
+    return hvf_pwrite_all(fd, hvf_ram + run->start, len, at);
+  }
+  if (hvf_punch(fd, at, (off_t)len) == 0) return 0;
+  while (len) {
+    size_t n = len < sizeof zero ? len : sizeof zero;
+    if (hvf_pwrite_all(fd, zero, n, at) != 0) return -1;
+    len -= n;
+    at += (off_t)n;
+  }
+  return 0;
+}
+
+// A changed host page can contain both data and 4 KiB zero ranges.
+// Merge equal kinds across page and probe boundaries, never over a gap.
+static int hvf_ram_queue(int fd, off_t at, HvfRamRun* run, uint64_t pos, size_t len, int discarded, int inc) {
+  static const uint8_t zero[4096];
+  while (len) {
+    size_t n = len < sizeof zero ? len : sizeof zero;
+    int empty = discarded || memcmp(hvf_ram + pos, zero, n) == 0;
+    if (run->len && (run->empty != empty || run->start + run->len != pos || run->len >= 1048576)) {
+      if (hvf_ram_flush(fd, at, run) != 0) return -1;
+    }
+    // A fresh file already reads as zero. A clone or an in-place
+    // hibernation update must explicitly replace the previous contents.
+    if (!empty || inc) {
+      if (!run->len) {
+        run->start = pos;
+        run->empty = empty;
+      }
+      run->len += n;
+    }
+    pos += n;
+    len -= n;
+  }
+  return 0;
+}
+
+static int hvf_put_ram(int fd, off_t at) {
   int inc = hvf_commit_cloned && hvf_base_fd >= 0 && (uint64_t)at == hvf_base_off;
   if (!inc && hvf_commit_cloned && ftruncate(fd, at) != 0) {
     return -1;
@@ -5139,44 +5190,19 @@ static int hvf_put_ram(int fd, off_t at) {
     errno = EINVAL;
     return -1;
   }
-  uint64_t start = 0;
-  size_t len = 0;
-  for (uint64_t o = 0; o < hvf_ram_size; o += sizeof zero) {
-    size_t n = hvf_ram_size - o < sizeof zero ? (size_t)(hvf_ram_size - o) : sizeof zero;
+  HvfRamRun run = {0};
+  for (uint64_t o = 0; o < hvf_ram_size; o += 65536) {
+    size_t n = hvf_ram_size - o < 65536 ? (size_t)(hvf_ram_size - o) : 65536;
     uint8_t state[16];
     hvf_ram_chunk(hvf_ram + o, n, pg, state);
-    for (size_t i = 0; i < n;) {
-      // Fresh files can skip individual 4 KiB zeros at no syscall
-      // cost. For clones, group adjacent pages to batch hole punches.
+    for (size_t i = 0; i < n; i += pg) {
       uint8_t kind = state[i / pg];
-      size_t k = inc ? pg : 4096;
-      while (inc && k < n - i && state[(i + k) / pg] == kind) {
-        k += pg;
-      }
-      if (k > n - i) k = n - i;
-      int skip = inc && kind == HVF_SAME;
-      int empty = kind == HVF_EMPTY || (!skip && memcmp(hvf_ram + o + i, zero, k) == 0);
-      if (!skip && !empty) {
-        if (!len) start = o + i;
-        len += k;
-      }
-      // Batch adjacent writes, but never span an unchanged page.
-      if (len && (skip || empty || len >= 1048576)) {
-        if (hvf_pwrite_all(fd, hvf_ram + start, len, at + (off_t)start) != 0) {
-          return -1;
-        }
-        len = 0;
-      }
-      if (inc && empty && hvf_punch(fd, at + (off_t)(o + i), (off_t)k) != 0 &&
-          hvf_pwrite_all(fd, zero, k, at + (off_t)(o + i)) != 0) {
-        return -1;
-      }
-      i += k;
+      if (inc && kind == HVF_SAME) continue;
+      size_t k = n - i < pg ? n - i : pg;
+      if (hvf_ram_queue(fd, at, &run, o + i, k, kind == HVF_EMPTY, inc) != 0) return -1;
     }
   }
-  if (len && hvf_pwrite_all(fd, hvf_ram + start, len, at + (off_t)start) != 0) {
-    return -1;
-  }
+  if (hvf_ram_flush(fd, at, &run) != 0) return -1;
   return ftruncate(fd, at + (off_t)hvf_ram_size);
 }
 
@@ -7311,45 +7337,25 @@ Term hvf_hib_update_run(Env e, Term* f, IoWork* w) {
   uint64_t pages = hvf_ram_size / ps;
   uint64_t first = (uint64_t)(uintptr_t)hvf_ram / ps;
   uint64_t ents[512];
-  uint64_t run   = 0, len = 0; // a run of changed pages: its first page, its length
-  int      err   = 0;
-  for (uint64_t i = 0; i <= pages && !err; i += 512) {
+  HvfRamRun run = {0};
+  int err = 0;
+  for (uint64_t i = 0; i < pages && !err; i += 512) {
     uint64_t k = pages - i < 512 ? pages - i : 512;
-    if (k && pread(pm, ents, k * 8, (off_t)((first + i) * 8)) != (ssize_t)(k * 8)) {
-      err = errno ? errno : EIO;
+    ssize_t got = pread(pm, ents, k * 8, (off_t)((first + i) * 8));
+    if (got != (ssize_t)(k * 8)) {
+      err = got < 0 ? errno : EIO;
       break;
     }
-    for (uint64_t j = 0; j <= k && !err; j++) {
+    for (uint64_t j = 0; j < k; j++) {
       // bit 63 present, 62 swapped, 61 a file page (or shared)
-      int changed = j < k && ((((ents[j] >> 63) & 1) && !((ents[j] >> 61) & 1)) || ((ents[j] >> 62) & 1));
-      if (changed) {
-        if (!len) {
-          run = i + j;
-        }
-        len++;
-        continue;
-      }
-      if (j == k && i + k < pages) {
-        break; // the run may go on in the next batch
-      }
-      if (len) {
-        uint8_t* at   = hvf_ram + run * ps;
-        uint64_t left = len * ps, done = 0;
-        while (done < left) {
-          ssize_t r = pwrite(hvf_base_fd, at + done, left - done, (off_t)(hvf_base_off + run * ps + done));
-          if (r < 0 && errno == EINTR) {
-            continue;
-          }
-          if (r <= 0) {
-            err = r < 0 ? errno : EIO;
-            break;
-          }
-          done += (uint64_t)r;
-        }
-        len = 0;
+      int changed = (((ents[j] >> 63) & 1) && !((ents[j] >> 61) & 1)) || ((ents[j] >> 62) & 1);
+      if (changed && hvf_ram_queue(hvf_base_fd, (off_t)hvf_base_off, &run, (i + j) * ps, ps, 0, 1) != 0) {
+        err = errno;
+        break;
       }
     }
   }
+  if (!err && hvf_ram_flush(hvf_base_fd, (off_t)hvf_base_off, &run) != 0) err = errno;
   close(pm);
   if (!err) {
     // the file holds all of RAM now: every page leaves the mapping, the
