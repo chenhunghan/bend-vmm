@@ -187,21 +187,39 @@ static uint8_t* hvf_ptr(uint64_t gpa, uint64_t len) {
 #define HVF_HW_SHIFT 14
 static _Atomic uint64_t* hvf_hw;
 static pthread_mutex_t   hvf_ram_lock = PTHREAD_MUTEX_INITIALIZER;
-static void              hvf_wrote(const uint8_t* p, uint64_t n) {
 #ifdef __APPLE__
-  if (hvf_hw == NULL || n == 0 || p < hvf_ram || (uint64_t)(p - hvf_ram) >= hvf_ram_size) {
+// Writes mark every touched page. A successful balloon replacement
+// removes the old charge, so forget only pages wholly replaced. Use
+// atomic masks even under hvf_ram_lock: other pages in the same word
+// can be written by a device at the same time.
+static void hvf_track_pages(const uint8_t* p, uint64_t n, int wrote) {
+  if (hvf_hw == NULL || !n || p < hvf_ram) {
     return;
   }
-  uint64_t a = (uint64_t)(p - hvf_ram) >> HVF_HW_SHIFT;
-  uint64_t z = ((uint64_t)(p - hvf_ram) + n - 1) >> HVF_HW_SHIFT;
-  for (uint64_t i = a; i <= z;) {
-    uint64_t w = i / 64, b = i % 64, m = z - i + 1 < 64 - b ? z - i + 1 : 64 - b;
+  uint64_t off = (uint64_t)(p - hvf_ram);
+  if (off >= hvf_ram_size || n > hvf_ram_size - off) {
+    return;
+  }
+  uint64_t mask = (1ull << HVF_HW_SHIFT) - 1;
+  uint64_t i = (off + (wrote ? 0 : mask)) >> HVF_HW_SHIFT;
+  uint64_t end = (off + n + (wrote ? mask : 0)) >> HVF_HW_SHIFT;
+  while (i < end) {
+    uint64_t w = i / 64, b = i % 64, m = end - i < 64 - b ? end - i : 64 - b;
     uint64_t bits = (m == 64 ? ~0ull : ((1ull << m) - 1)) << b;
-    if ((atomic_load_explicit(&hvf_hw[w], memory_order_relaxed) & bits) != bits) {
+    uint64_t marked = atomic_load_explicit(&hvf_hw[w], memory_order_relaxed) & bits;
+    if (wrote && marked != bits) {
       atomic_fetch_or_explicit(&hvf_hw[w], bits, memory_order_relaxed);
+    } else if (!wrote && marked) {
+      atomic_fetch_and_explicit(&hvf_hw[w], ~bits, memory_order_relaxed);
     }
     i += m;
   }
+}
+#endif
+
+static void hvf_wrote(const uint8_t* p, uint64_t n) {
+#ifdef __APPLE__
+  hvf_track_pages(p, n, 1);
 #else
   (void)p;
   (void)n;
@@ -7537,6 +7555,8 @@ static void hvf_ram_drop_locked(uint8_t* a, uint64_t n) {
       fprintf(stderr, "[trace] balloon: fresh pages at 0x%llx refused\n", (unsigned long long)gpa);
     }
     madvise(a, n, MADV_FREE_REUSABLE);
+  } else {
+    hvf_track_pages(a, n, 0);
   }
   if (vmb_map(a, gpa, n, VMB_R | VMB_W | VMB_X) != 0) {
     fprintf(stderr, "bend-vmm: cannot map guest RAM back at 0x%llx after a balloon release\n", (unsigned long long)gpa);
