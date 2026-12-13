@@ -5792,9 +5792,14 @@ Term hvf_chmod_run(Env e, Term* f, IoWork* w) {
 #define HVF_LAN_PIECE (HVF_LAN_DGRAM - 12)
 #define HVF_LAN_PARTS 8 // senders whose packets are being joined at once
 
+// Keep the invalid descriptors separate so the frame buffers live in
+// zero-fill storage instead of adding nearly 580 KiB to every binary.
 static struct {
-  int      fd;
-  int      wake[2];
+  int fd;
+  int wake[2];
+} hvf_lan_io = {.fd = -1, .wake = {-1, -1}};
+
+static struct {
   char     dir[104];
   char     self[32];
   uint8_t  held[HVF_LAN_FRAME];
@@ -5807,14 +5812,14 @@ static struct {
   } part[HVF_LAN_PARTS];
   uint32_t part_next;
   uint8_t  dgram[HVF_LAN_DGRAM];
-} hvf_lan = {.fd = -1, .wake = {-1, -1}};
+} hvf_lan;
 
 static int hvf_lan_addr(struct sockaddr_un* a, const char* name);
 
 // This VM's socket leaves the LAN when the VMM exits.
 static void hvf_lan_leave(void) {
   struct sockaddr_un a;
-  if (hvf_lan.fd >= 0 && hvf_lan_addr(&a, hvf_lan.self) == 0) {
+  if (hvf_lan_io.fd >= 0 && hvf_lan_addr(&a, hvf_lan.self) == 0) {
     unlink(a.sun_path);
   }
 }
@@ -5853,7 +5858,7 @@ Term hvf_lan_open_run(Env e, Term* f, IoWork* w) {
     }
     int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
     int sz = 1 << 20;
-    if (fd < 0 || bind(fd, (struct sockaddr*)&a, sizeof a) != 0 || pipe(hvf_lan.wake) != 0) {
+    if (fd < 0 || bind(fd, (struct sockaddr*)&a, sizeof a) != 0 || pipe(hvf_lan_io.wake) != 0) {
       err = errno;
       if (fd >= 0) {
         close(fd);
@@ -5864,10 +5869,10 @@ Term hvf_lan_open_run(Env e, Term* f, IoWork* w) {
       setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
       fcntl(fd, F_SETFL, O_NONBLOCK);
       fcntl(fd, F_SETFD, FD_CLOEXEC);
-      fcntl(hvf_lan.wake[0], F_SETFL, O_NONBLOCK);
-      fcntl(hvf_lan.wake[0], F_SETFD, FD_CLOEXEC);
-      fcntl(hvf_lan.wake[1], F_SETFD, FD_CLOEXEC);
-      hvf_lan.fd = fd;
+      fcntl(hvf_lan_io.wake[0], F_SETFL, O_NONBLOCK);
+      fcntl(hvf_lan_io.wake[0], F_SETFD, FD_CLOEXEC);
+      fcntl(hvf_lan_io.wake[1], F_SETFD, FD_CLOEXEC);
+      hvf_lan_io.fd = fd;
       atexit(hvf_lan_leave);
     }
   }
@@ -5885,7 +5890,7 @@ static void hvf_lan_sendto(const char* name, struct iovec* iov, int niov, u64 to
   }
   if (total <= HVF_LAN_DGRAM) {
     struct msghdr m = {.msg_name = &a, .msg_namelen = sizeof a, .msg_iov = iov, .msg_iovlen = niov};
-    (void)sendmsg(hvf_lan.fd, &m, MSG_DONTWAIT);
+    (void)sendmsg(hvf_lan_io.fd, &m, MSG_DONTWAIT);
     return;
   }
   static uint8_t pk[HVF_LAN_FRAME];
@@ -5902,7 +5907,7 @@ static void hvf_lan_sendto(const char* name, struct iovec* iov, int niov, u64 to
     memcpy(h + 8, &o, 4);
     struct iovec  v[2] = {{h, 12}, {pk + off, n}};
     struct msghdr m    = {.msg_name = &a, .msg_namelen = sizeof a, .msg_iov = v, .msg_iovlen = 2};
-    if (sendmsg(hvf_lan.fd, &m, MSG_DONTWAIT) < 0) {
+    if (sendmsg(hvf_lan_io.fd, &m, MSG_DONTWAIT) < 0) {
       return;
     }
   }
@@ -5918,7 +5923,7 @@ Term hvf_lan_send_run(Env e, Term* f, IoWork* w) {
   char*    b    = io_cbuf(e, f[1], &nb, CID(Con));
   uint8_t* hva[HVF_MAX_IOVS];
   u64      len[HVF_MAX_IOVS];
-  int      k = hvf_lan.fd >= 0 ? hvf_iovs(b, nb, hva, len, HVF_MAX_IOVS) : -1;
+  int      k = hvf_lan_io.fd >= 0 ? hvf_iovs(b, nb, hva, len, HVF_MAX_IOVS) : -1;
   struct iovec iov[HVF_MAX_IOVS];
   u64          total = 0;
   for (int i = 0; i < k; i++) {
@@ -5938,7 +5943,7 @@ Term hvf_lan_send_run(Env e, Term* f, IoWork* w) {
 // in the LAN directory (Files.lan_peers picks a broadcast's).
 Term hvf_lan_names_run(Env e, Term* f, IoWork* w) {
   Term  xs = term_pak(CID(Nil), 0);
-  DIR*  d  = hvf_lan.fd >= 0 ? opendir(hvf_lan.dir) : NULL;
+  DIR*  d  = hvf_lan_io.fd >= 0 ? opendir(hvf_lan.dir) : NULL;
   for (struct dirent* de; d && (de = readdir(d)) != NULL;) {
     xs = io_node(e, CID(Con), io_str(e, de->d_name, strlen(de->d_name)), xs);
   }
@@ -5989,9 +5994,9 @@ static Term hvf_lan_read(Env e, IoWork* w) {
   for (;;) {
     struct sockaddr_un from = {0};
     socklen_t          fl   = sizeof from;
-    ssize_t            n    = recvfrom(hvf_lan.fd, hvf_lan.dgram, sizeof hvf_lan.dgram, MSG_DONTWAIT, (struct sockaddr*)&from, &fl);
+    ssize_t            n    = recvfrom(hvf_lan_io.fd, hvf_lan.dgram, sizeof hvf_lan.dgram, MSG_DONTWAIT, (struct sockaddr*)&from, &fl);
     if (n <= 0) {
-      return io_wait_on(w, hvf_lan.fd, POLLIN, 0, hvf_lan_read);
+      return io_wait_on(w, hvf_lan_io.fd, POLLIN, 0, hvf_lan_read);
     }
     if (hvf_lan.dgram[0] != 0xFF) {
       memcpy(hvf_lan.held, hvf_lan.dgram, (size_t)n);
@@ -6008,10 +6013,10 @@ static Term hvf_lan_read(Env e, IoWork* w) {
 
 static Term hvf_lan_taken(Env e, IoWork* w) {
   char b[64];
-  while (read(hvf_lan.wake[0], b, sizeof b) > 0) {
+  while (read(hvf_lan_io.wake[0], b, sizeof b) > 0) {
   }
   if (hvf_lan.held_len) {
-    return io_wait_on(w, hvf_lan.wake[0], POLLIN, 0, hvf_lan_taken);
+    return io_wait_on(w, hvf_lan_io.wake[0], POLLIN, 0, hvf_lan_taken);
   }
   return hvf_lan_read(e, w);
 }
@@ -6024,7 +6029,7 @@ static Term hvf_lan_never(Env e, IoWork* w) {
 }
 
 Term hvf_lan_recv_run(Env e, Term* f, IoWork* w) {
-  if (hvf_lan.fd < 0) {
+  if (hvf_lan_io.fd < 0) {
     return hvf_lan_never(e, w);
   }
   return hvf_lan_taken(e, w);
@@ -6057,7 +6062,7 @@ Term hvf_lan_to_ram_run(Env e, Term* f, IoWork* w) {
 Term hvf_lan_release_run(Env e, Term* f, IoWork* w) {
   if (hvf_lan.held_len) {
     hvf_lan.held_len = 0;
-    (void)!write(hvf_lan.wake[1], "x", 1);
+    (void)!write(hvf_lan_io.wake[1], "x", 1);
   }
   return (Term)0;
 }
@@ -6510,7 +6515,7 @@ Term hvf_fwd_accept_run(Env e, Term* f, IoWork* w) {
 // makes that window wide (bend-vk8s: a 2 GiB guest after a hibernate, its
 // RAM a file mapping). close() waits for such a thread to let go.
 static void hvf_reexec_release(void) {
-  if (hvf_lan.fd >= 0) {
+  if (hvf_lan_io.fd >= 0) {
     hvf_lan_leave();
   }
   if (hvf_ctl_fd >= 0) {
