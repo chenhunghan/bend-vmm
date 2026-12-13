@@ -170,8 +170,29 @@ def inflated_n(i: K.Inflated) -> U32:
     case K.Inflated{b, f}:
       U32.from_nat(List.length(&2, V.Iov, f))
 
+# Flatten block numbers and masks to check the ordering as well as
+# exactly which pages a split or repeated group contributes.
+def masks(ps: +List<K.Part>) -> +List<U32>:
+  match ps:
+    case Nil{}:
+      []
+    case Con{K.Part{block, mask}, rest}:
+      Con{block, Con{mask, masks(rest)}}
+
 def main() -> IO(Unit):
   do IO<Unit>:
+    +wire : +List<U32> = [4, 3, 2, 1, 255, 255, 255, 255, 42, 0, 0]
+    T.eq_str("balloon pages: little endian, incomplete tail", show(K.Balloon.pfns(3n, wire)), "[16909060, 4294967295]")
+    T.eq_str("balloon pages: one word of fuel", show(K.Balloon.pfns(1n, wire)), "[16909060]")
+    T.eq_str("balloon pages: no fuel", show(K.Balloon.pfns(0n, wire)), "[]")
+    T.eq_str("balloon pages: no complete word", show(K.Balloon.pfns(2n, [1, 2])), "[]")
+    T.eq_str("balloon masks: ordered groups", show(masks(K.Balloon.batch([0, 3, 5, 6, 9]))), "[0, 9, 1, 6, 2, 2]")
+    +mixed : +List<U32> = [259, 256, 260, 261, 258, 257, 260]
+    T.eq_str("balloon masks: separated groups and duplicate", show(masks(K.Balloon.batch(mixed))), "[64, 15, 65, 3]")
+    +joined : K.Inflated = K.Balloon.inflate_all(mixed, K.Balloon.new())
+    T.eq_u32("balloon masks: one whole block", inflated_n(joined), 1)
+    T.eq_u32("balloon masks: two distinct pages kept", K.Balloon.kept(inflated_bal(joined)), 2)
+    T.eq_u32("balloon masks: count still tracks input words", K.Balloon.actual(inflated_bal(joined)), 7)
     T.eq_str("balloon reporting: both buffers used, length 0", show(mem(run(2), 6144, 20)), "[0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]")
     T.eq_str("balloon reporting: no whole block, memory kept", show(mem(run(2), 8192, 4)), "[7, 7, 7, 7]")
     T.ok("balloon reporting: the pass used buffers", used(run(2)))

@@ -275,14 +275,7 @@ def Balloon.part_le(x: Part, y: Part) -> Bool:
 def Balloon.part_of(+pfn: U32) -> Part:
   Part{(pfn >> 2n : U32), Balloon.bit(pfn)}
 
-def Balloon.parts_of(pfns: +List<U32>) -> +List<Part>:
-  match pfns:
-    case Nil{}:
-      []
-    case Con{+pfn, rest}:
-      Con{Balloon.part_of(pfn), Balloon.parts_of(rest)}
-
-# A part onto sorted parts: joined with the first when they share a block.
+# A part onto parts: joined with the first when they share a block.
 def Balloon.join_into(+p: Part, xs: +List<Part>) -> +List<Part>:
   match p:
     case Part{+b, +m}:
@@ -294,16 +287,20 @@ def Balloon.join_into(+p: Part, xs: +List<Part>) -> +List<Part>:
             case Part{+c, +n}:
               Bool.pick(+List<Part>, U32.is_eq(b, c), Con{Part{b, (m .|. n : U32)}, rest}, Con{Part{b, m}, Con{Part{c, n}, rest}})
 
+# Adjacent pages of the same block can share a mask before sorting.
+def Balloon.groups(pfns: +List<U32>) -> +List<Part>:
+  match pfns:
+    case Nil{}:
+      []
+    case Con{+pfn, rest}:
+      Balloon.join_into(Balloon.part_of(pfn), Balloon.groups(rest))
+
 def Balloon.join(ps: +List<Part>) -> +List<Part>:
   match ps:
     case Nil{}:
       []
     case Con{p, rest}:
       Balloon.join_into(p, Balloon.join(rest))
-
-# A buffer's pages as masks, one per block, in block order.
-def Balloon.batch(+pfns: +List<U32>) -> +List<Part>:
-  Balloon.join(List.sort(~Part, ~Balloon.part_le, Balloon.parts_of(pfns)))
 
 def Balloon.ordered.go(ps: +List<Part>, +prev: U32) -> Bool:
   match ps:
@@ -314,6 +311,13 @@ def Balloon.ordered.go(ps: +List<Part>, +prev: U32) -> Bool:
         case Part{+b, m}:
           Bool.and(U32.is_lt(prev, b), Balloon.ordered.go(rest, b))
 
+def Balloon.strict(ps: +List<Part>) -> Bool:
+  match ps:
+    case Nil{}:
+      True{}
+    case Con{Part{b, m}, rest}:
+      Balloon.ordered.go(rest, b)
+
 def Balloon.ordered.pick(sorted: Bool, +ps: +List<Part>) -> +List<Part>:
   match sorted:
     case True{}:
@@ -321,16 +325,22 @@ def Balloon.ordered.pick(sorted: Bool, +ps: +List<Part>) -> +List<Part>:
     case False{}:
       List.sort(~Part, ~Balloon.part_le, ps)
 
-# The masks in block order (a state from an older snapshot may hold them in
-# any order).
+# An older snapshot can hold the partial masks in any order.
 def Balloon.ordered(+ps: +List<Part>) -> +List<Part>:
-  match ps:
-    case Nil{}:
-      []
-    case Con{p, rest}:
-      match p:
-        case Part{+b, +m}:
-          Balloon.ordered.pick(Balloon.ordered.go(rest, b), Con{Part{b, m}, rest})
+  Balloon.ordered.pick(Balloon.strict(ps), ps)
+
+# A strictly increasing batch already has one mask per block. Otherwise
+# sort and combine masks for blocks separated in the input.
+def Balloon.batch.pick(sorted: Bool, +ps: +List<Part>) -> +List<Part>:
+  match sorted:
+    case True{}:
+      ps
+    case False{}:
+      Balloon.join(List.sort(~Part, ~Balloon.part_le, ps))
+
+def Balloon.batch(pfns: +List<U32>) -> +List<Part>:
+  +ps = Balloon.groups(pfns)
+  Balloon.batch.pick(Balloon.strict(ps), ps)
 
 def Balloon.keep(+p: Part, +i: Inflated) -> Inflated:
   match i:
@@ -338,9 +348,13 @@ def Balloon.keep(+p: Part, +i: Inflated) -> Inflated:
       Inflated{Bal{t, a, Con{p, ps}}, free}
 
 def Balloon.one_in(+b: U32, +m: U32, +i: Inflated) -> Inflated:
-  match i:
-    case Inflated{Bal{t, a, ps}, +free}:
-      Bool.pick(Inflated, U32.is_eq(m, 15), Inflated{Bal{t, a, ps}, Con{Balloon.block_iov(b), free}}, Inflated{Bal{t, a, Con{Part{b, m}, ps}}, free})
+  match m:
+    case 15:
+      match i:
+        case Inflated{bal, free}:
+          Inflated{bal, Con{Balloon.block_iov(b), free}}
+    case _:
+      Balloon.keep(Part{b, m}, i)
 
 def Balloon.in_only(ns: +List<Part>) -> Inflated:
   match ns:
@@ -389,7 +403,11 @@ def Balloon.inflate_all(+pfns: +List<U32>, +b: Bal) -> Inflated:
         Balloon.in_merge(Nat.add(List.length(&2, Part, os), List.length(&2, Part, ns)), os, ns))
 
 def Balloon.out_one(+b: U32, +m: U32, +rest: +List<Part>) -> +List<Part>:
-  Bool.pick(+List<Part>, U32.is_zero(m), rest, Con{Part{b, m}, rest})
+  match m:
+    case 0:
+      rest
+    case _:
+      Con{Part{b, m}, rest}
 
 def Balloon.out_merge(fuel: Nat, os: +List<Part>, ns: +List<Part>) -> +List<Part>:
   match fuel:
@@ -421,19 +439,14 @@ def Balloon.deflate_all(+pfns: +List<U32>, +b: Bal) -> Bal:
       +k = U32.from_nat(List.length(&2, U32, pfns))
       Bal{t, Bool.pick(U32, U32.is_le(a, k), 0, (a - k : U32)), Balloon.out_merge(Nat.add(List.length(&2, Part, os), List.length(&2, Part, ns)), os, ns)}
 
-# The u32 page numbers of a buffer's bytes (little-endian).
+# Decode complete little-endian words in one pass. A short tail never
+# contributes a page number, and fuel still caps the number decoded.
 def Balloon.pfns(fuel: Nat, bs: +List<U32>) -> +List<U32>:
-  match fuel:
-    case 0n:
+  match fuel bs:
+    case 1n+f Con{a, Con{b, Con{c, Con{d, rest}}}}:
+      Con{B.Bytes.read_le32([a, b, c, d]), Balloon.pfns(f, rest)}
+    case _ _:
       []
-    case 1n+f:
-      match bs:
-        case Nil{}:
-          []
-        case Con{b, rest}:
-          +all : +List<U32> = Con{b, rest}
-          Bool.pick(+List<U32>, Nat.is_lt(List.length(&2, U32, all), 4n), [],
-            Con{B.Bytes.read_le32(all), Balloon.pfns(f, List.drop(&2, U32, all, 4n))})
 
 # A pass with the device's state.
 type BalPass is Data:
