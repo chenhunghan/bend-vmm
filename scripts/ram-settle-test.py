@@ -40,7 +40,10 @@ static unsigned char expected[pages], seen[pages];
 #define MAP_FAILED ((void *)-1)
 #define mmap(a,...) (fail_replace ? MAP_FAILED : (a))
 #define mach_vm_remap(task,addr,len,...) remap(*(addr), len)
-static void remap(uintptr_t addr, uint64_t len) {
+enum { KERN_SUCCESS = 0 };
+static int fail_call;
+static void hvf_wrote(const uint8_t*, uint64_t);
+static int remap(uintptr_t addr, uint64_t len) {
   size_t off = addr - (uintptr_t)hvf_ram;
   assert(off % page == 0 && len && len % page == 0 && off + len <= sizeof ram);
   calls++;
@@ -48,6 +51,13 @@ static void remap(uintptr_t addr, uint64_t len) {
     assert(!seen[i]);
     seen[i] = 1;
   }
+  if (calls == fail_call) {
+    // Simulate a device marking a different page of the word taken
+    // earlier in this pass. Requeueing the failure must preserve it.
+    hvf_wrote(ram + 54 * page, 1);
+    return 1;
+  }
+  return KERN_SUCCESS;
 }
 """
 test = r"""
@@ -99,6 +109,30 @@ int main(void) {
   fail_replace = 0;
   release(65 * page + 1, 3 * page);
   settle();
+  // Only the middle run fails. It crosses two word boundaries.
+  hvf_wrote(ram, page);
+  write_bytes(62 * page, 71 * page);
+  hvf_wrote(ram + 200 * page, page);
+  calls = 0;
+  memset(seen, 0, sizeof seen);
+  fail_call = 2;
+  assert(hvf_ram_settle_run(0, NULL, NULL) == 32 && calls == 3);
+  fail_call = 0;
+  release(63 * page, page);
+  expected[54] = 1;
+  settle();
+  settle();
+  // A fully marked word and padding bits in the last word.
+  write_bytes(0, sizeof ram);
+  bits[3] = UINT64_MAX;
+  settle();
+  assert(calls == 1);
+  for (int i = 0; i < pages; i += 2) write_bytes(i * page, 1);
+  settle();
+  for (int i = 0; i < pages; ++i) {
+    write_bytes(i * page, page);
+    settle();
+  }
   srand(42);
   for (int j = 0; j < 256; ++j) {
     for (int i = 0; i < 100; ++i) {
@@ -108,14 +142,14 @@ int main(void) {
     }
     settle();
   }
-  puts("PASS settle skips replaced pages and keeps failed releases and later writes");
+  puts("PASS settle skips replaced pages and retries failed remaps and keeps later writes");
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "settle.c"
     path.write_text(prelude +
                     section("#define HVF_HW_SHIFT", "static uint64_t hvf_u64") +
-                    section("Term hvf_ram_settle_run(", "// Hvf.ram_kib") +
+                    section("// Hvf.ram_settle()", "// Hvf.ram_kib") +
                     section("static void hvf_ram_drop_locked(", "#else") + test)
     subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra",
                     "-Wno-unused-parameter", "-Wno-unused-variable", "-Werror",

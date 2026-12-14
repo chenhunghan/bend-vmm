@@ -7198,41 +7198,54 @@ Term hvf_size_kib_run(Env e, Term* f, IoWork* w) {
 
 // Hvf.ram_settle() -> U32: maps the guest RAM the host wrote since the last
 // call again onto itself (hvf_wrote: the second charge for it goes); the
-// KiB it covered, or 0xFFFFFFFF where nothing needs it (Linux: KVM's memory
+// KiB successfully remapped, or 0xFFFFFFFF where nothing needs it (Linux: KVM's memory
 // is charged once).
+#ifdef __APPLE__
+// The caller already took the marks for these pages. Restore them on
+// failure without overwriting any new marks from concurrent device IO.
+static uint64_t hvf_settle_pages(uint64_t first, uint64_t end) {
+  uint8_t* p = hvf_ram + (first << HVF_HW_SHIFT);
+  uint64_t n = (end - first) << HVF_HW_SHIFT;
+  mach_vm_address_t t = (mach_vm_address_t)p;
+  vm_prot_t cur, max;
+  if (mach_vm_remap(mach_task_self(), &t, n, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), t,
+                    FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS) {
+    hvf_wrote(p, n);
+    return 0;
+  }
+  return end - first;
+}
+#endif
+
 Term hvf_ram_settle_run(Env e, Term* f, IoWork* w) {
 #ifdef __APPLE__
   if (hvf_hw == NULL) {
     return (Term)HVF_ERR;
   }
   uint64_t pages = hvf_ram_size >> HVF_HW_SHIFT, words = (pages + 63) / 64, done = 0;
-  uint64_t run = 0, len = 0;
+  uint64_t first = 0, end = 0;
   pthread_mutex_lock(&hvf_ram_lock);
-  for (uint64_t wi = 0; wi <= words; wi++) {
-    uint64_t bits = wi < words && atomic_load_explicit(&hvf_hw[wi], memory_order_relaxed)
-                        ? atomic_exchange_explicit(&hvf_hw[wi], 0, memory_order_relaxed)
-                        : 0;
-    for (uint64_t b = 0; b < 64; b++) {
-      uint64_t pg = wi * 64 + b;
-      int      on = (bits >> b) & 1 && pg < pages;
-      if (on) {
-        run = len ? run : pg;
-        len++;
-        continue;
+  for (uint64_t wi = 0; wi < words; wi++) {
+    if (!atomic_load_explicit(&hvf_hw[wi], memory_order_relaxed)) continue;
+    uint64_t bits = atomic_exchange_explicit(&hvf_hw[wi], 0, memory_order_relaxed);
+    uint64_t base = wi * 64;
+    if (pages - base < 64) bits &= (1ull << (pages - base)) - 1;
+    // Skip gaps and consume a contiguous run at a time. Keep the last
+    // run pending so it can extend across any number of full words.
+    while (bits) {
+      uint64_t start = base + __builtin_ctzll(bits);
+      if (start != end) {
+        if (end) done += hvf_settle_pages(first, end);
+        first = start;
       }
-      if (len) {
-        mach_vm_address_t t = (mach_vm_address_t)(hvf_ram + (run << HVF_HW_SHIFT));
-        vm_prot_t         cur, max;
-        mach_vm_remap(mach_task_self(), &t, len << HVF_HW_SHIFT, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), t,
-                      FALSE, &cur, &max, VM_INHERIT_NONE);
-        done += len;
-        len = 0;
-      }
-      if (!bits && !len) {
-        break;
-      }
+      // Adding the lowest set bit carries through its whole run.
+      // Overflow means the run reached the end of the word.
+      uint64_t next = bits + (bits & -bits);
+      end = base + (next ? __builtin_ctzll(next) : 64);
+      bits &= next;
     }
   }
+  if (end) done += hvf_settle_pages(first, end);
   pthread_mutex_unlock(&hvf_ram_lock);
   return (Term)(u32)(done << (HVF_HW_SHIFT - 10));
 #else
