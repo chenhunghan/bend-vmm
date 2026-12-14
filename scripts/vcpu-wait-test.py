@@ -77,15 +77,14 @@ static void service_hook(HvfCpu* c) {
 #define hvf_service service_hook
 """
 gate = section("static void hvf_gate(", "#ifdef __APPLE__") + "  (void)total;\n}\n"
+gate += section("static void hvf_ungate(", "\n}\n") + "\n}\n"
 fake = r"""
 static void hvf_do(HvfCpu* c, int cpu) {
   assert(cpu == 0);
   if (c->op == OP_RUN) {
     hvf_gate(c);
     while (parked_guest) usleep(100);
-    pthread_mutex_lock(&hvf_gate_mu);
-    hvf_running--;
-    pthread_mutex_unlock(&hvf_gate_mu);
+    hvf_ungate();
   }
   c->out[0] = 123;
   c->nout = 1;
@@ -139,7 +138,13 @@ int main(void) {
   Term t = post(OP_RUN);
   assert(!t && spins == 40);
   now += 1000000;
+  // Exiting must publish completion even while the status side
+  // holds the gate lock. Entry still needs that lock.
+  while (atomic_load(&hvf_running) != 1) usleep(100);
+  pthread_mutex_lock(&hvf_gate_mu);
   parked_guest = 0;
+  while (atomic_load(&hvf_running) != 0) usleep(100);
+  pthread_mutex_unlock(&hvf_gate_mu);
   finish(t);
   finish(post(OP_GET_REG));
   assert(c->slow_run);

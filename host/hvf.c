@@ -907,7 +907,7 @@ static void hvf_apply(HvfCpu* c, HvfQueued* q) {
 static pthread_mutex_t hvf_gate_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  hvf_gate_cv = PTHREAD_COND_INITIALIZER;
 static int             hvf_paused;
-static int             hvf_running;     // vCPUs inside hv_vcpu_run
+static _Atomic int     hvf_running;     // vCPUs inside hv_vcpu_run
 static uint64_t        hvf_pause_start; // the host clock at pause (mach_absolute_time on macOS)
 static uint64_t        hvf_pause_total; // the length of every pause so far, in the same units
 static int             hvf_save_gen;    // bumped by each snapshot
@@ -1510,7 +1510,7 @@ static void hvf_gate(HvfCpu* c) {
     }
   }
   uint64_t total = hvf_pause_total;
-  hvf_running++;
+  atomic_fetch_add(&hvf_running, 1);
   pthread_mutex_unlock(&hvf_gate_mu);
   (void)waited;
 #ifdef __APPLE__
@@ -1526,10 +1526,10 @@ static void hvf_gate(HvfCpu* c) {
 }
 
 static void hvf_ungate(void) {
-  pthread_mutex_lock(&hvf_gate_mu);
-  hvf_running--;
-  pthread_cond_broadcast(&hvf_gate_cv);
-  pthread_mutex_unlock(&hvf_gate_mu);
+  // Only Hvf.pause_state polls this count. Entry increments under
+  // the gate lock, so the count can only fall while paused. Publish
+  // completion before a status reader observes the last vCPU leave.
+  atomic_fetch_sub(&hvf_running, 1);
 }
 
 #ifdef __APPLE__
@@ -5089,7 +5089,7 @@ Term hvf_exit_counts_run(Env e, Term* f, IoWork* w) {
 // Hvf.pause_state() -> List<U32>: [paused, vCPUs still inside the guest].
 Term hvf_pause_state_run(Env e, Term* f, IoWork* w) {
   pthread_mutex_lock(&hvf_gate_mu);
-  uint32_t ws[2] = {(uint32_t)hvf_paused, (uint32_t)hvf_running};
+  uint32_t ws[2] = {(uint32_t)hvf_paused, (uint32_t)atomic_load(&hvf_running)};
   pthread_mutex_unlock(&hvf_gate_mu);
   if (ws[0] && ws[1]) {
     hvf_kick_all();
