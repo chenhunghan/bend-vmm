@@ -45,3 +45,15 @@ def L.image.zboot_zstd():
 
 def L.image.zboot_not():
   {==}
+
+def L.image.codec_xz():
+  {==}
+
+def L.image.codec_short():
+  {==}
+
+def L.image.codec_gzip():
+  {==}
+
+def L.image.codec_raw():
+  {==}

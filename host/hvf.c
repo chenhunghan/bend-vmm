@@ -1992,9 +1992,27 @@ static int64_t hvf_gunzip(uint8_t* src, uint64_t n, uint8_t* dst, uint64_t room)
   return hvf_inflate(src, n, dst, room, 31);
 }
 
-// Hvf.load(path, gpa_hi, gpa_lo, gz, off, len) -> U32: copies a file into
-// RAM, inflating it first when gz (src/boot/image.bend decides: Image.is_gzip,
-// Image.zboot); len bytes from off only, when len is not 0 (an EFI zboot
+// A single XZ stream. Limit decoder workspace separately from the output
+// in guest RAM. Resolve the stable liblzma ABI only for an XZ kernel.
+static int64_t hvf_unxz(const uint8_t* src, size_t n, uint8_t* dst, size_t room) {
+#ifdef __APPLE__
+  void* lib = dlopen("/usr/lib/liblzma.5.dylib", RTLD_NOW | RTLD_LOCAL);
+#else
+  void* lib = dlopen("liblzma.so.5", RTLD_NOW | RTLD_LOCAL);
+#endif
+  if (!lib) return -1;
+  int (*decode)(uint64_t*, uint32_t, const void*, const uint8_t*, size_t*,
+                size_t, uint8_t*, size_t*, size_t) = dlsym(lib, "lzma_stream_buffer_decode");
+  uint64_t limit = 32u << 20;
+  size_t in = 0, out = 0;
+  int ok = decode && decode(&limit, 0, NULL, src, &in, n, dst, &out, room) == 0;
+  dlclose(lib);
+  return ok && in == n && out > 0 && out <= INT64_MAX ? (int64_t)out : -1;
+}
+
+// Hvf.load(path, gpa_hi, gpa_lo, codec, off, len) -> U32: copies a file into
+// RAM, decoding as directed by Image.codec (0 raw, 1 gzip, 2 XZ) or
+// Image.zboot (gzip). With nonzero len, load only len bytes from off (an EFI zboot
 // image's payload). The size in RAM, or 0xFFFFFFFF.
 Term hvf_load_run(Env e, Term* f, IoWork* w) {
   u64   n;
@@ -2025,7 +2043,9 @@ Term hvf_load_run(Env e, Term* f, IoWork* w) {
   if ((u32)f[3] != 0) {
     uint8_t* dst = hvf_ptr(gpa, 1);
     if (dst) {
-      got = hvf_gunzip(file + off, len, dst, hvf_ram_size - (gpa - hvf_ram_base));
+      size_t room = hvf_ram_size - (gpa - hvf_ram_base);
+      if ((u32)f[3] == 1) got = hvf_gunzip(file + off, len, dst, room);
+      if ((u32)f[3] == 2) got = hvf_unxz(file + off, len, dst, room);
       hvf_wrote(dst, got > 0 ? (uint64_t)got : 0);
     }
   } else {

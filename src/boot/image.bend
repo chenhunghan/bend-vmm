@@ -139,3 +139,9 @@ def Image.zboot(+head: +List<U32>) -> Maybe<&2, Zboot>:
   # "zimg" (7a 69 6d 67), "gzip" (67 7a 69 70)
   +ok = Image.tag(head, 4n, 122, 105, 109, 103) && Image.tag(head, 24n, 103, 122, 105, 112) && U32.is_ne(Image.le32(head, 12n), 0)
   Bool.pick(Maybe<&2, Zboot>, ok, Some{Zboot{Image.le32(head, 8n), Image.le32(head, 12n)}}, None{})
+
+# Direct kernel boot. The XZ magic is fd 37 7a 58 5a 00. Image.byte
+# returns 256 at EOF, so a missing final zero cannot match.
+def Image.codec(+head: +List<U32>) -> U32:
+  +xz = Image.tag(head, 0n, 253, 55, 122, 88) && U32.is_eq(Image.byte(head, 4n), 90) && U32.is_eq(Image.byte(head, 5n), 0)
+  Bool.pick(U32, xz, 2, Bool.to_u32(Image.is_gzip(head)))

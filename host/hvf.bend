@@ -21,7 +21,7 @@ def Hvf.init(ram_mb: U32, gicd_hi: U32, gicd_lo: U32, gicr_hi: U32, gicr_lo: U32
   import "./hvf.c"
   import "./hvf.js"
 
-def Hvf.load(path: String, gpa_hi: U32, gpa_lo: U32, gz: U32, off: U32, len: U32) -> IO(U32):
+def Hvf.load(path: String, gpa_hi: U32, gpa_lo: U32, codec: U32, off: U32, len: U32) -> IO(U32):
   import "./hvf.c"
   import "./hvf.js"
 
@@ -767,7 +767,7 @@ def Host.head_n(path: String, n: U32) -> IO(+List<U32>):
     r : Result<&1, &1, U32 & String, File> <- File.open(path, "r")
     Host.head_n.opened(r, n)
 
-# Copies a file into RAM at gpa, inflating it when it is gzip-compressed,
+# Copies a file into RAM at gpa, inflating it for gzip or XZ,
 # or only its gzip payload when it is an EFI zboot image (src/boot/image.bend
 # decides from its first bytes): its size in RAM, or 0xFFFFFFFF.
 def Host.load.go(+path: String, +h: U32, +l: U32, +head: +List<U32>, z: Maybe<&2, I.Zboot>) -> IO(U32):
@@ -775,7 +775,7 @@ def Host.load.go(+path: String, +h: U32, +l: U32, +head: +List<U32>, z: Maybe<&2
     case Some{I.Zboot{off, len}}:
       Hvf.load(path, h, l, 1, off, len)
     case None{}:
-      Hvf.load(path, h, l, Bool.to_u32(I.Image.is_gzip(head)), 0, 0)
+      Hvf.load(path, h, l, I.Image.codec(head), 0, 0)
 
 # Copies a file into RAM at gpa as it is (an initrd: the kernel unpacks a
 # compressed one itself): its size, or 0xFFFFFFFF.

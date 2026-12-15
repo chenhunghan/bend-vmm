@@ -122,6 +122,14 @@ if [ -f host/main.bend ] && [ "${SKIP_LINUX:-0}" != 1 ] && arm; then
   echo "== 3. linux boot"
   scripts/linux-assets.sh >/dev/null || { red "linux assets failed"; exit 1; }
   expect "linux boots to init" 120 "BEND-VMM-BOOT-OK" ./out/bend-vmm --kernel out/linux/linux --initrd out/linux/initrd.cpio
+  python3 scripts/kernel-xz-test.py || { red "XZ decoder check failed"; exit 1; }
+  python3 - <<'PYXZ' || { red "XZ kernel compression failed"; exit 1; }
+import lzma, shutil
+with open("out/linux/linux", "rb") as src, lzma.open("out/linux/linux.xz", "wb", preset=1) as dst:
+    shutil.copyfileobj(src, dst)
+PYXZ
+  expect "XZ linux boots to init" 120 "BEND-VMM-BOOT-OK" ./out/bend-vmm --kernel out/linux/linux.xz --initrd out/linux/initrd.cpio
+  rm -f out/linux/linux.xz
   expect "linux powers off" 120 "stopped (0)" ./out/bend-vmm --kernel out/linux/linux --initrd out/linux/initrd.cpio
   expect "linux smp (4 cpus)" 120 "Brought up 1 node, 4 CPUs" ./out/bend-vmm --cpus 4 --kernel out/linux/linux --initrd out/linux/initrd.cpio
 fi

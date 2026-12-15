@@ -73,3 +73,17 @@ law image.zboot_zstd:
 # A plain gzip kernel, or a header cut short: none.
 law image.zboot_not:
   {I.Image.zboot([31, 139, 8, 0]) == None{} : Maybe<&2, I.Zboot>}
+
+# Proposed: direct kernel compression from RFC 1952 and the XZ file
+# format, section 2.1.1.1 (Stream Header Magic Bytes).
+law image.codec_xz:
+  {I.Image.codec([253, 55, 122, 88, 90, 0, 0, 4]) == 2 : U32}
+
+law image.codec_short:
+  {I.Image.codec([253, 55, 122, 88, 90]) == 0 : U32}
+
+law image.codec_gzip:
+  {I.Image.codec([31, 139, 8, 0]) == 1 : U32}
+
+law image.codec_raw:
+  {I.Image.codec([77, 90, 0, 0]) == 0 : U32}

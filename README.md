@@ -18,10 +18,13 @@ sockets and guest memory where Bend tells it to.
 
 ## What it runs
 
-- Linux kernels as `Image`, gzip-compressed `vmlinuz` (Debian, Ubuntu) or an
+- Linux kernels as raw or XZ-compressed `Image`, gzip-compressed `vmlinuz` (Debian, Ubuntu) or an
   EFI zboot `vmlinuz` with a gzip payload (Alpine's, Fedora's), with an
   initramfs (compressed or not: the kernel unpacks it), up to 64 vCPUs (one host thread each), GICv3 and the arch timer
   in Hypervisor.framework.
+  Direct XZ boot uses the system liblzma 5 and accepts one XZ stream
+  with up to 32 MiB of decoder memory. Use `xz -T1 -6 -c Image > Image.xz`
+  for a portable kernel. The loader writes directly into guest RAM.
 - Serial console (PL011, `ttyAMA0`) with interactive input; `Ctrl-A x` quits;
   also virtio-console (`hvc0`).
 - Networking with no root or entitlements: virtio-net behind a user-mode NAT
@@ -84,7 +87,7 @@ Options:
 
 | Option | Meaning |
 |---|---|
-| `--kernel FILE` | Linux `Image`, gzip-compressed `vmlinuz`, or an EFI zboot `vmlinuz` whose payload is gzip |
+| `--kernel FILE` | Linux `Image` (raw or XZ), gzip-compressed `vmlinuz`, or an EFI zboot `vmlinuz` whose payload is gzip |
 | `--initrd FILE` | initramfs |
 | `--cmdline "…"` | kernel command line (default `console=ttyAMA0 earlycon=pl011,0x9000000`) |
 | `--mem MiB` | guest RAM (default 512) |
