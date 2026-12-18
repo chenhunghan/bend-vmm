@@ -187,6 +187,13 @@ floor (`Csum.small`, `Tcp.small`).
   receiving host joins them (MTU 2022 keeps an ordinary frame in one
   datagram). LAN TCP between two VMs went 56 -> 91 MB/s; the sending VMM's
   main thread is then the limit (33 datagrams per 64 KiB packet).
+  On macOS, the MAC-named socket is receive-only. Each outgoing peer
+  has a persistent connected datagram sender, so sends never disconnect
+  per packet in XNU. The sender binds a unique private name and unlinks
+  it immediately. recvfrom uses the bound address for fragment identity.
+  The VM drops a stale sender when its peer disappears or changes inode.
+  Up to 256 senders are cached per VM, subject to the process file limit.
+  Linux keeps the shared socket. Both paths use the same frame bytes.
 - Lifecycle: SIGTERM presses a virtio power key (systemd guests shut down in
   a few seconds); `scripts/ubuntu-check.sh` boots Ubuntu 24.04's cloud image.
 

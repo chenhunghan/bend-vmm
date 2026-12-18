@@ -5710,8 +5710,134 @@ static struct {
 
 static int hvf_lan_addr(struct sockaddr_un* a, const char* name);
 
+#if defined(__APPLE__) || defined(HVF_TEST_CONNECTED_LAN)
+// A named Unix datagram send temporarily connects and disconnects in XNU.
+// Keep the receiver unconnected. Each outgoing peer gets its own socket,
+// used only by the LAN send effect. Serialize complete frames with cleanup.
+#define HVF_LAN_CONNECTED 1
+#define HVF_LAN_PEERS 256
+typedef struct {
+  int   fd;
+  dev_t dev;
+  ino_t ino;
+  char  name[32];
+} HvfLanTx;
+
+static struct {
+  HvfLanTx peer[HVF_LAN_PEERS];
+  int      count;
+  int      stopped;
+  int      warned;
+} hvf_tx;
+static pthread_mutex_t hvf_tx_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void hvf_tx_drop(int i) {
+  close(hvf_tx.peer[i].fd);
+  hvf_tx.peer[i] = hvf_tx.peer[--hvf_tx.count];
+}
+
+static void hvf_tx_stop(void) {
+  pthread_mutex_lock(&hvf_tx_lock);
+  hvf_tx.stopped = 1;
+  while (hvf_tx.count) {
+    hvf_tx_drop(hvf_tx.count - 1);
+  }
+  pthread_mutex_unlock(&hvf_tx_lock);
+}
+
+// Bind before connecting so recvfrom can distinguish concurrent fragment
+// streams. XNU keeps the bound address in unp_addr after unlink. A fresh
+// name also prevents a reconnect from completing an old partial frame.
+static int hvf_tx_open(struct sockaddr_un* dest) {
+  struct sockaddr_un src;
+  char               tmp[20];
+  unsigned long long id;
+  arc4random_buf(&id, sizeof id);
+  snprintf(tmp, sizeof tmp, ".t%016llx", id);
+  if (hvf_lan_addr(&src, tmp) != 0) {
+    return -1;
+  }
+  int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+  if (fd < 0) {
+    if (!hvf_tx.warned && (errno == EMFILE || errno == ENFILE)) {
+      hvf_tx.warned = 1;
+      perror("bend-vmm: LAN sender descriptor limit");
+    }
+    return -1;
+  }
+  if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0 ||
+      bind(fd, (struct sockaddr*)&src, sizeof src) < 0) {
+    close(fd);
+    return -1;
+  }
+  int mode = chmod(src.sun_path, 0600);
+  if (unlink(src.sun_path) < 0 || mode < 0 || connect(fd, (struct sockaddr*)dest, sizeof *dest) < 0) {
+    close(fd);
+    return -1;
+  }
+  int sz = 1 << 20;
+  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+  return fd;
+}
+
+static int hvf_tx_same(HvfLanTx* p, const struct stat* st) {
+  return S_ISSOCK(st->st_mode) && p->dev == st->st_dev && p->ino == st->st_ino;
+}
+
+static int hvf_tx_peer(const char* name, struct sockaddr_un* dest) {
+  struct stat st;
+  if (hvf_tx.stopped || strlen(name) >= sizeof hvf_tx.peer[0].name || strchr(name, '/')) {
+    return -1;
+  }
+  int live = lstat(dest->sun_path, &st) == 0 && S_ISSOCK(st.st_mode);
+  for (int i = 0; i < hvf_tx.count; i++) {
+    HvfLanTx* p = &hvf_tx.peer[i];
+    if (!strcmp(p->name, name)) {
+      if (live && hvf_tx_same(p, &st)) {
+        return i;
+      }
+      hvf_tx_drop(i);
+      break;
+    }
+  }
+  if (!live) {
+    return -1;
+  }
+  // Prune on discovery, before opening another descriptor. The process
+  // limit can be lower than the table limit. Never evict a live peer.
+  for (int i = hvf_tx.count - 1; i >= 0; i--) {
+    struct sockaddr_un a;
+    struct stat        old;
+    HvfLanTx*          p = &hvf_tx.peer[i];
+    if (hvf_lan_addr(&a, p->name) != 0 || lstat(a.sun_path, &old) < 0 || !hvf_tx_same(p, &old)) {
+      hvf_tx_drop(i);
+    }
+  }
+  if (hvf_tx.count == HVF_LAN_PEERS) {
+    if (!hvf_tx.warned) {
+      hvf_tx.warned = 1;
+      fprintf(stderr, "bend-vmm: LAN sender limit (%d peers) reached\n", HVF_LAN_PEERS);
+    }
+    return -1;
+  }
+  int fd = hvf_tx_open(dest);
+  if (fd < 0) {
+    return -1;
+  }
+  HvfLanTx* p = &hvf_tx.peer[hvf_tx.count];
+  p->fd = fd;
+  p->dev = st.st_dev;
+  p->ino = st.st_ino;
+  strcpy(p->name, name);
+  return hvf_tx.count++;
+}
+#endif
+
 // This VM's socket leaves the LAN when the VMM exits.
 static void hvf_lan_leave(void) {
+#ifdef HVF_LAN_CONNECTED
+  hvf_tx_stop();
+#endif
   struct sockaddr_un a;
   if (hvf_lan.fd >= 0 && hvf_lan_addr(&a, hvf_lan.self) == 0) {
     unlink(a.sun_path);
@@ -5775,17 +5901,13 @@ Term hvf_lan_open_run(Env e, Term* f, IoWork* w) {
   return (Term)(u32)err;
 }
 
-// A packet to name: one datagram, or pieces (see HVF_LAN_DGRAM); a VM gone
-// or full drops it, as a switch would (a piece lost loses the packet).
-static void hvf_lan_sendto(const char* name, struct iovec* iov, int niov, u64 total) {
-  struct sockaddr_un a;
-  if (hvf_lan_addr(&a, name) != 0) {
-    return;
-  }
+// A packet to one peer. A missing piece loses the entire frame.
+static int hvf_lan_frame(int fd, struct sockaddr_un* dest, struct iovec* iov, int niov, u64 total) {
+  struct msghdr m = {.msg_name = dest, .msg_namelen = dest ? sizeof *dest : 0};
   if (total <= HVF_LAN_DGRAM) {
-    struct msghdr m = {.msg_name = &a, .msg_namelen = sizeof a, .msg_iov = iov, .msg_iovlen = niov};
-    (void)sendmsg(hvf_lan.fd, &m, MSG_DONTWAIT);
-    return;
+    m.msg_iov = iov;
+    m.msg_iovlen = niov;
+    return sendmsg(fd, &m, MSG_DONTWAIT) < 0 ? errno : 0;
   }
   static uint8_t pk[HVF_LAN_FRAME];
   u64            at = 0;
@@ -5800,11 +5922,35 @@ static void hvf_lan_sendto(const char* name, struct iovec* iov, int niov, u64 to
     memcpy(h + 4, &t, 4);
     memcpy(h + 8, &o, 4);
     struct iovec  v[2] = {{h, 12}, {pk + off, n}};
-    struct msghdr m    = {.msg_name = &a, .msg_namelen = sizeof a, .msg_iov = v, .msg_iovlen = 2};
-    if (sendmsg(hvf_lan.fd, &m, MSG_DONTWAIT) < 0) {
-      return;
+    m.msg_iov = v;
+    m.msg_iovlen = 2;
+    if (sendmsg(fd, &m, MSG_DONTWAIT) < 0) {
+      return errno;
     }
   }
+  return 0;
+}
+
+static void hvf_lan_sendto(const char* name, struct iovec* iov, int niov, u64 total) {
+  struct sockaddr_un a;
+  if (hvf_lan_addr(&a, name) != 0) {
+    return;
+  }
+#ifdef HVF_LAN_CONNECTED
+  pthread_mutex_lock(&hvf_tx_lock);
+  int i = hvf_tx_peer(name, &a);
+  if (i >= 0) {
+    int err = hvf_lan_frame(hvf_tx.peer[i].fd, NULL, iov, niov, total);
+    // Keep the connection under queue pressure. Never retry part of a
+    // frame on a replacement peer or fall back to a named send.
+    if (err == ECONNRESET || err == ECONNREFUSED || err == ENOTCONN || err == EPIPE || err == EBADF) {
+      hvf_tx_drop(i);
+    }
+  }
+  pthread_mutex_unlock(&hvf_tx_lock);
+#else
+  (void)hvf_lan_frame(hvf_lan.fd, &a, iov, niov, total);
+#endif
 }
 
 // Hvf.lan_send(name, iovs) -> U32: sends the frame in guest RAM at iovs to
