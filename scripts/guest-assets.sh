@@ -11,12 +11,19 @@ kver=6.8.0-147-generic
 deb="${kver}_${kver%-generic}.147_arm64.deb"
 pool=https://ports.ubuntu.com/ubuntu-ports/pool/main/l/linux
 image_sha=fbfbc667645cc0717a062e8ced1189fac86240b723bab9f801b6224fdbf1344b
-if ! echo "$image_sha  out/guest/Image" | shasum -a 256 -c - >/dev/null 2>&1; then
+# check-host exercises both the compressed and the raw boot paths.
+gz_sha=bebc6361614f80daa9a9f2234b5b25567361cdbc1252934ae5bd2d93e493ea35
+if ! echo "$gz_sha  out/guest/vmlinuz" | shasum -a 256 -c - >/dev/null 2>&1; then
   curl -fsSL -o out/guest/image.deb "$pool/linux-image-unsigned-$deb"
-  ar p out/guest/image.deb data.tar | tar -xOf - "./boot/vmlinuz-$kver" | gunzip -c > out/guest/Image.new
+  ar p out/guest/image.deb data.tar | tar -xOf - "./boot/vmlinuz-$kver" > out/guest/vmlinuz.new
+  echo "$gz_sha  out/guest/vmlinuz.new" | shasum -a 256 -c - >/dev/null
+  mv out/guest/vmlinuz.new out/guest/vmlinuz
+  rm -f out/guest/image.deb
+fi
+if ! echo "$image_sha  out/guest/Image" | shasum -a 256 -c - >/dev/null 2>&1; then
+  gunzip -c out/guest/vmlinuz > out/guest/Image.new
   echo "$image_sha  out/guest/Image.new" | shasum -a 256 -c - >/dev/null
   mv out/guest/Image.new out/guest/Image
-  rm -f out/guest/image.deb
 fi
 if [ ! -f out/guest/busybox ]; then
   apk=$(curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.20/main/aarch64/ | grep -o 'busybox-static-[0-9][^"]*\.apk' | head -1)
