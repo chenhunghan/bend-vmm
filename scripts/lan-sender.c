@@ -39,10 +39,19 @@ static int fake_bind(const struct sockaddr *p) {
 #define socket(a,b,c) (++opened + 100)
 #define bind(fd,p,n) fake_bind(p)
 #define connect(fd,p,n) ((void)(p), connected++, 0)
-#define close(fd) ((void)(fd), closed++, 0)
+static int fake_close(int fd) {
+  assert(fd > 100);
+  closed++;
+  return 0;
+}
+static int fake_unlink(const char *path) {
+  assert(!strcmp(path, bound));
+  return 0;
+}
+#define close fake_close
 #define fcntl(fd,cmd,flags) (0)
 #define chmod(path,mode) (0)
-#define unlink(path) (0)
+#define unlink fake_unlink
 #define setsockopt(fd,level,key,p,n) ((void)(p))
 #define lstat(path,st) fake_stat(path,st)
 #else
@@ -74,7 +83,7 @@ static ssize_t capture(int fd, struct msghdr *m, int flags) {
     return -1;
   }
   size_t start = used;
-  for (int i = 0; i < m->msg_iovlen; i++) {
+  for (size_t i = 0; i < (size_t)m->msg_iovlen; i++) {
     size_t n = m->msg_iov[i].iov_len;
     assert(used + n <= sizeof bytes);
     memcpy(bytes + used, m->msg_iov[i].iov_base, n);
