@@ -163,7 +163,14 @@ else:
     check("the guest puts 1024 MiB in the balloon (status json)", '"actual_mib":1024' in st and '"target_mib":1024' in st, st)
     ex = re.search(r'"exits":\[(.*)\]', st)
     check("status json counts each vCPU's exits", ex is not None and '{"cpu":0,' in ex.group(1) and '{"cpu":1,' in ex.group(1) and '"mmio":' in ex.group(1), st)
+    # (the guest reports the balloon full before the VMM has released its
+    # last pages: within 5 s they are the host's)
     low = vm.rss()
+    for _ in range(int(10 * slow)):
+        if full - low >= 500:
+            break
+        time.sleep(0.5)
+        low = vm.rss()
     check("inflating gives the host its memory (%d -> %d MiB)" % (full, low), full - low >= 500, "%d -> %d" % (full, low))
     ctl("balloon 0")
     for _ in range(int(60 * slow)):
