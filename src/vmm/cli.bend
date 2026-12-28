@@ -11,7 +11,7 @@ import ../disk/pack.bend as Pk
 
 def Cli.flags() -> +List<String>:
   ["--kernel", "--initrd", "--payload", "--cmdline", "--mem", "--cpus", "--disk", "--share", "--restore",
-   "--control", "--vsock", "--display", "--firmware", "--vars", "--forward", "--lan", "--console-log", "--balloon", "--pack"]
+   "--control", "--vsock", "--display", "--firmware", "--vars", "--forward", "--lan", "--console-log", "--balloon", "--pack", "--pmem"]
 
 def Cli.known(+flag: String, fs: +List<String>) -> Bool:
   match fs:

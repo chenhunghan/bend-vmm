@@ -837,7 +837,7 @@ def dsnap.after(ok: Bool, +dst: String, +old: String, +gen: String) -> IO(U32):
 # resumes if it was running. Each writable disk is kept with it
 # (src/vmm/disksnap.bend): copied first, its GEN in the saved command line,
 # the copies placed before the snapshot. Answers 0 or an errno.
-@unsafe def snapshot(+mc: Chan(M.Machine), +path: String) -> IO(U32):
+@unsafe def snapshot.take(+mc: Chan(M.Machine), +path: String) -> IO(U32):
   do IO<U32>:
     +was : U32 <- pause_vm()
     +m : M.Machine <- take(mc)
@@ -869,6 +869,20 @@ def dsnap.after(ok: Bool, +dst: String, +old: String, +gen: String) -> IO(U32):
     put(mc, m)
     resume_if(U32.is_zero(was))
     return rc
+
+# Not with --pmem: the file could be another one by the time of the restore.
+# 95 is EOPNOTSUPP.
+@unsafe def snapshot.if(pmem: Bool, +mc: Chan(M.Machine), +path: String) -> IO(U32):
+  match pmem:
+    case True{}:
+      IO.pure(U32, 95)
+    case False{}:
+      snapshot.take(mc, path)
+
+@unsafe def snapshot(+mc: Chan(M.Machine), +path: String) -> IO(U32):
+  do IO<U32>:
+    +units : U32 <- H.Hvf.pmem("", 0, 0)
+    snapshot.if(U32.is_ne(units, 0), mc, path)
 
 # The hibernate file once RAM maps it (rc 0): removed at once, so none is
 # left behind, a crash included; RAM keeps it open (Hvf.snap_rebase), and
@@ -1789,6 +1803,23 @@ def place_initrd(present: Bool, path: String, at: U.U64) -> IO(U32):
 def no_image() -> I.ImageInfo:
   I.ImageInfo{U.U64.zero(), U.U64.zero(), U.U64.zero()}
 
+# The value of a flag that src/vmm/opts.bend doesn't keep.
+def flag_of(flag: String) -> IO(String):
+  do IO<String>:
+    args : List<String> <- H.Hvf.args()
+    +prog : U32 <- H.Hvf.prog()
+    return Cli.Cli.find(List.drop(&1, String, args, U32.to_nat(prog)), flag)
+
+# --pmem: maps the file past RAM. Its size in 2 MiB units, 0 without one.
+def map_pmem(at: U.U64) -> IO(U32):
+  match at:
+    case U.U64{hi, lo}:
+      do IO<U32>:
+        +path : String <- flag_of("--pmem")
+        +units : U32 <- H.Hvf.pmem(path, hi, lo)
+        die_if(Bool.not(String.is_empty(path)) && U32.is_zero(units), "cannot map " ++ path ++ " (--pmem takes a file of whole 2 MiB, up to 16 GiB)")
+        return units
+
 # Writes the DTB and the initrd where the layout says; answers (entry, dtb).
 def boot_linux.lay(lay: I.Layout, o: Op.Opts, +ilen: U32, nslots: Nat) -> IO(U.U64 & U.U64):
   match lay o:
@@ -1796,7 +1827,9 @@ def boot_linux.lay(lay: I.Layout, o: Op.Opts, +ilen: U32, nslots: Nat) -> IO(U.U
       +has_rd = U32.is_ne(ilen, 0)
       do IO<U.U64 & U.U64>:
         cfg : T.DtbCfg = T.DtbCfg{U32.to_nat(cpus), ram_bytes(mem), cmdline, initrd_of(has_rd, rd, rd_end), nslots, display_of(dp), False{}}
-        rc : U32 <- H.Host.write(dtb, T.Dtb.build(cfg))
+        +pmem : U.U64 = L.Layout.pmem_base(mem)
+        units : U32 <- map_pmem(pmem)
+        rc : U32 <- H.Host.write(dtb, T.Dtb.build_pmem(cfg, pmem, units))
         die_if(U32.is_ne(rc, 0), "writing the DTB")
         got : U32 <- place_initrd(has_rd, initrd, rd)
         die_if(U32.is_ne(got, ilen), "loading the initrd")
@@ -2674,6 +2707,7 @@ def usage() -> String:
     "                [--display WxH[,headless]] [--forward [ADDR:]HOSTPORT:GUESTPORT,...]",
     "                [--lan DIR,ip=A.B.C.D/N[,mac=xx:xx:xx:xx:xx:xx]] [--share DIR,quota=SIZE,inodes=N]",
     "                [--console-log PATH,max=SIZE[,keep=N]] [--balloon auto|auto,max=PCT|free-page-reporting|off]",
+    "                [--pmem FILE]",
     "       bend-vmm --firmware CODE.fd --vars VARS.fd [--disk IMG] ...   (UEFI)",
     "       bend-vmm --restore SNAPSHOT [--disk, --share, ... as taken] [--control PATH] [--forward ...]",
     "       bend-vmm --payload FILE.bin                                   (bare metal)",

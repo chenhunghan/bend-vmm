@@ -63,3 +63,13 @@ law layout.flash_too_big:
 
 law layout.flash_unsized:
   {L.Layout.flash_fits(4294967295) == False{} : Bool}
+
+# Proposed: program memory starts at the first GiB boundary past RAM.
+law layout.pmem_after_2g:
+  {L.Layout.pmem_base(2048) == U.U64{0, 3221225472} : U.U64}
+
+law layout.pmem_after_part:
+  {L.Layout.pmem_base(1025) == U.U64{0, 3221225472} : U.U64}
+
+law layout.pmem_past_4g:
+  {L.Layout.pmem_base(12288) == U.U64{3, 1073741824} : U.U64}

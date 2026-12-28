@@ -15,3 +15,6 @@ def L.dtb.display():
 
 def L.dtb.flash():
   {==}
+
+def L.dtb.no_pmem():
+  {==}

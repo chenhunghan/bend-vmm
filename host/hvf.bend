@@ -685,6 +685,13 @@ def Hvf.flash(op: U32, a: U32, b: U32, bytes: +List<U32>) -> IO(U32):
   import "./hvf.c"
   import "./hvf.js"
 
+# --pmem (host/hvf.c): maps the file at a guest address (its high and low
+# words) and answers its size in 2 MiB units, 0 when it cannot. Without a
+# path, the size of the one mapped, 0 for none.
+def Hvf.pmem(path: String, hi: U32, lo: U32) -> IO(U32):
+  import "./hvf.c"
+  import "./hvf.js"
+
 # The framebuffer and its window (host/hvf.c).
 def Hvf.fb_init(width: U32, height: U32) -> IO(U32):
   import "./hvf.c"

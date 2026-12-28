@@ -48,3 +48,12 @@ def L.layout.flash_too_big():
 
 def L.layout.flash_unsized():
   {==}
+
+def L.layout.pmem_after_2g():
+  {==}
+
+def L.layout.pmem_after_part():
+  {==}
+
+def L.layout.pmem_past_4g():
+  {==}

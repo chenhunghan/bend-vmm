@@ -157,6 +157,7 @@ io_eff(CID(Hvf.dir_facts), () => ({ $: CID(Nil) }));
 io_eff(CID(Hvf.fb_present), (w) => io_tup(w, { $: CID(Nil) }));
 io_eff(CID(Hvf.fw_load), hvf_unavailable);
 io_eff(CID(Hvf.flash), () => 0);
+io_eff(CID(Hvf.pmem), () => 0);
 io_eff(CID(Hvf.out_flush), () => 0);
 io_eff(CID(Hvf.log_state), () => ({ $: CID(Nil) }));
 io_eff(CID(Hvf.log_put), () => 0);

@@ -105,6 +105,7 @@ Options:
 | `--version`, `--help` | the release, the options |
 | `--control SOCK` | a Unix socket for management commands (below) |
 | `--pack NAME` | a pack: one read-only virtio-blk disk, empty at start, that host files join while the VM runs (`pack add PATH` below); the guest finds it by its serial, NAME (1 to 20 of `A-Z a-z 0-9 . _ -`, at `/sys/block/vdX/serial`) |
+| `--pmem FILE` | a file (whole 2 MiB units) mapped read-only past the guest's RAM, as `/dev/pmem0`: with EROFS on it, mounted `-o dax=always`, the guest runs programs in place, from the host's cache of the file and not from guest RAM (arm64 `--kernel` boots only; no snapshots) |
 | `--restore FILE` | start from a snapshot; pass the same `--disk`, `--share`, `--vsock`, `--firmware` and `--vars` it was taken with (a snapshot cannot choose host files by itself); `--forward` comes from this command line, not the snapshot |
 
 Linux (KVM): the same binary builds on Linux arm64 (clang, `libx11-dev`)

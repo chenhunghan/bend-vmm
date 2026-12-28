@@ -18,6 +18,8 @@ import ../lib/u64.bend as U
 #                      slot n uses SPI 16 + n (INTID 48 + n)
 #   framebuffer        268435456 (0x1000_0000), 16 MiB (with --display)
 #   RAM                1073741824 (0x4000_0000) upward
+#   program memory     the first GiB boundary past RAM (--pmem), a file that
+#                      the host maps read-only and executable
 # Every device region in a Bus must be disjoint; RAM is not on the bus (the
 # host maps it, so it never traps).
 
@@ -79,6 +81,11 @@ def Layout.virtio_slots() -> U32:
 
 def Layout.ram_base() -> U.U64:
   U.U64{0, 1073741824}
+
+# Where --pmem maps its file, for mem MiB of RAM: RAM starts at 1 GiB, and
+# the first GiB boundary past its end is in the kernel's linear map.
+def Layout.pmem_base(mem: U32) -> U.U64:
+  U.U64.shl(30n, U.U64{0, (1 + ((mem + 1023 : U32) / 1024 : U32) : U32)})
 
 # Base address of virtio slot n.
 def Layout.virtio_slot(n: U32) -> U.U64:

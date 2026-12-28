@@ -567,9 +567,10 @@ static int vmb_create(uint64_t gicd, uint64_t gicr, uint32_t ncpus) {
   return 0;
 }
 
-// Memory slots by guest base: RAM, the flash banks, the framebuffer.
+// Memory slots by guest base: RAM, the flash banks, the framebuffer, the
+// program memory (at 2 GiB or above).
 static uint32_t kvm_slot(uint64_t gpa) {
-  return gpa == 0 ? 1 : gpa == 0x4000000ull ? 2 : gpa == 0x10000000ull ? 3 : 0;
+  return gpa == 0 ? 1 : gpa == 0x4000000ull ? 2 : gpa == 0x10000000ull ? 3 : gpa >= 0x80000000ull ? 4 : 0;
 }
 
 static int vmb_map(void* host, uint64_t gpa, uint64_t size, int prot) {
@@ -6794,6 +6795,43 @@ Term hvf_fw_load_run(Env e, Term* f, IoWork* w) {
   return (Term)(u32)rc;
 }
 
+// Program memory
+// ==============
+//
+// --pmem maps a file into the guest's physical memory, read-only. The guest
+// runs programs from it in place, so they take no guest RAM: their pages are
+// the host's cache of the file, which it shares between VMs and drops when it
+// needs the memory. Hypervisor.framework refuses a shared read-only mapping;
+// a private one that nobody writes is the same pages. The device model never
+// reads this memory: a virtio buffer in it is refused as one outside RAM.
+
+#define HVF_PMEM_UNIT 0x200000ull
+
+static u32 hvf_pmem_units;
+
+// Hvf.pmem(path, hi, lo) -> U32 (host/hvf.bend).
+Term hvf_pmem_run(Env e, Term* f, IoWork* w) {
+  u64      n;
+  char*    path = io_cstr(e, f[0], &n);
+  uint64_t gpa  = (uint64_t)(u32)f[1] << 32 | (u32)f[2];
+  if (path[0] && !hvf_pmem_units) {
+    int         fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size % HVF_PMEM_UNIT == 0
+        && (uint64_t)st.st_size <= 1ull << 34) {
+      void* m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+      if (m != MAP_FAILED && vmb_map(m, gpa, (uint64_t)st.st_size, VMB_R | VMB_X) == 0) {
+        hvf_pmem_units = (u32)((uint64_t)st.st_size / HVF_PMEM_UNIT);
+      }
+    }
+    if (fd >= 0) {
+      close(fd);
+    }
+  }
+  free(path);
+  return (Term)hvf_pmem_units;
+}
+
 // Persists [off, off+len) of bank 1 to the --vars file.
 static void hvf_flash_sync(uint64_t off, uint64_t len) {
   if (hvf_vars_fd >= 0 && pwrite(hvf_vars_fd, hvf_flash1 + off, len, (off_t)off) != (ssize_t)len) {
@@ -8200,6 +8238,9 @@ static void __attribute__((constructor)) hvf_use(void) {
 #endif
 #ifdef CID(Hvf.fw_load)
   io_eff(CID(Hvf.fw_load), hvf_fw_load_run);
+#endif
+#ifdef CID(Hvf.pmem)
+  io_eff(CID(Hvf.pmem), hvf_pmem_run);
 #endif
 #ifdef CID(Hvf.flash)
   io_eff(CID(Hvf.flash), hvf_flash_run);

@@ -156,7 +156,7 @@ def Conf.head_path(+dir: String, +v: String) -> String:
 
 def Conf.value(+dir: String, +flag: String, +v: String) -> String:
   Bool.pick(String, String.eq(flag, "--kernel") || String.eq(flag, "--initrd") || String.eq(flag, "--payload")
-      || String.eq(flag, "--vsock") || String.eq(flag, "--firmware") || String.eq(flag, "--vars") || String.eq(flag, "--control"),
+      || String.eq(flag, "--vsock") || String.eq(flag, "--firmware") || String.eq(flag, "--vars") || String.eq(flag, "--control") || String.eq(flag, "--pmem"),
     Conf.path(dir, v),
   Bool.pick(String, String.eq(flag, "--disk"), String.join(Conf.disks(dir, String.split(v, ',')), ","),
   Bool.pick(String, String.eq(flag, "--share") || String.eq(flag, "--console-log") || String.eq(flag, "--lan"),

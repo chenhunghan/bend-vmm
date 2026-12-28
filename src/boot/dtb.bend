@@ -43,6 +43,9 @@ import ../vmm/layout.bend as Lay
 #     compatible = "simple-framebuffer"; reg = <0 0x10000000 0 0x1000000>;
 #     width = <w>; height = <h>; stride = <4 w>; format = "a8r8g8b8";
 #   };
+#   pmem@<base> {                                      (only with --pmem)
+#     compatible = "pmem-region"; reg = <u64 base> <u64 size>;
+#   };
 #   virtio_mmio@<a000000 + 0x200 n> {
 #     compatible = "virtio,mmio"; reg = <0 (0xa000000 + 0x200 n) 0 0x200>;
 #     interrupts = <0 (16 + n) 1>; dma-coherent;
@@ -191,3 +194,20 @@ def Dtb.tree(cfg: DtbCfg) -> F.Node:
 
 def Dtb.build(cfg: DtbCfg) -> +List<U32>:
   F.Fdt.build(Dtb.tree(cfg), 0)
+
+# Memory at base that holds a file, of units of 2 MiB: Linux makes it
+# /dev/pmem0, on which a file system can map its files in place (DAX).
+def Dtb.pmem(+base: U.U64, units: U32) -> F.Node:
+  +reg = List.append(&2, U32, B.Bytes.be64(base), B.Bytes.be64(U.U64.shl(21n, U.U64{0, units})))
+  F.Node{"pmem@" ++ Dtb.unit(base), [F.Prop.str("compatible", "pmem-region"), F.Prop{"reg", reg}], []}
+
+def Dtb.and_pmem.go(none: Bool, base: U.U64, units: U32, t: F.Node) -> F.Node:
+  match none t:
+    case True{} t:
+      t
+    case False{} F.Node{name, props, kids}:
+      F.Node{name, props, List.append(&2, F.Node, kids, [Dtb.pmem(base, units)])}
+
+# The tree with that memory in it, or without it for no units.
+def Dtb.build_pmem(cfg: DtbCfg, base: U.U64, +units: U32) -> +List<U32>:
+  F.Fdt.build(Dtb.and_pmem.go(U32.is_zero(units), base, units, Dtb.tree(cfg)), 0)
