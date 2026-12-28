@@ -4,6 +4,7 @@ import ../src/vmm/abi.bend as V
 import ../src/vmm/sim.bend as S
 import ../src/virtio/device.bend as D
 import ../src/vmm/machine.bend as M
+import ../src/vmm/loggate.bend as G
 import ./t.bend as T
 
 # Sequences of exits through one Machine on the simulator, plus the single
@@ -80,6 +81,24 @@ def one(r: Maybe<&1, S.Sim & M.Step>) -> String:
 
 def run(cpu: U32, e: V.RawExit) -> String:
   one(S.Sim.run(100000n, M.Step, S.Sim.new(w(1073741824), 64n), M.Machine.on_exit(cpu, M.Machine.new(2n, [D.RngKind{}]), e)))
+
+def onces(ls: +List<String>) -> String:
+  match ls:
+    case Nil{}:
+      ""
+    case l <> t:
+      Bool.show(G.Gate.once(l)) ++ " " ++ onces(t)
+
+# Whether each log line of one exit is printed only once a run (G.Gate.once).
+def once_lines(r: Maybe<&1, S.Sim & M.Step>) -> String:
+  match r:
+    case None{}:
+      "out of fuel"
+    case Some{(s, step)}:
+      onces(S.Sim.logs(s))
+
+def once(e: V.RawExit) -> String:
+  once_lines(S.Sim.run(100000n, M.Step, S.Sim.new(w(1073741824), 64n), M.Machine.on_exit(0, M.Machine.new(2n, [D.RngKind{}]), e)))
 
 # A step of a sequence: an exit on a cpu, or bytes typed on the console.
 type Ev is Data:
@@ -172,6 +191,10 @@ def main() -> IO(Unit):
     T.eq_str("machine mrs", run(0, exc(1644167265, 0, 0, 0, 0, 0, 0)), "run | [x3=0x0] | pc+1 | [] | [] | [] | log 1")
     T.eq_str("machine msr", run(0, exc(1644167264, 0, 0, 0, 0, 0, 0)), "run | [] | pc+1 | [] | [] | [] | log 1")
     T.eq_str("machine unknown mmio store", run(0, store(184549376, 7)), "run | [] | pc+1 | [] | [] | [] | log 1")
+    T.eq_str("machine msr log once a run", once(exc(1644167264, 0, 0, 0, 0, 0, 0)), "True ")
+    T.eq_str("machine mrs log once a run", once(exc(1644167265, 0, 0, 0, 0, 0, 0)), "True ")
+    T.eq_str("machine unknown mmio log every time", once(store(184549376, 7)), "False ")
+    T.eq_str("machine unknown exit log every time", once(V.UnknownExit{9}), "False ")
     T.eq_str("machine load to xzr", run(0, exc(2476670976, 150994968, 0, 0, 0, 0, 0)), "run | [] | pc+1 | [] | [] | [] | log 0")
     T.eq_str("machine no isv", run(0, exc(2449473536, 167772160, 0, 0, 0, 0, 0)), "stop 2 | [] | pc+0 | [] | [] | [] | log 1")
     T.eq_str("machine insn abort", run(0, exc(2147483648, 0, 0, 0, 0, 0, 0)), "stop 3 | [] | pc+0 | [] | [] | [] | log 1")

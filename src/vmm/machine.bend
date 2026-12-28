@@ -52,7 +52,8 @@ import ./abi.bend as V
 #     Smc{_}:     as Hvc{0}, then VmAdvancePc (an SMC trap returns to the SMC).
 #     Wfx:        VmAdvancePc, Idle.
 #     SysReg:     a read (MRS) sets register rt to 0 unless rt is 31; both
-#                 directions VmLog the register; VmAdvancePc. Run.
+#                 directions VmLog the register (on every trap; the host
+#                 prints each text once a run: Gate.once); VmAdvancePc. Run.
 #     InsnAbort:  VmLog, Stop{3}.
 #     Other{ec}:  VmLog, Stop{4}.
 #   VtimerActivated, Canceled: Run, no effects.
