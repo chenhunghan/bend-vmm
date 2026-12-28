@@ -409,8 +409,8 @@ comments); `bend-vmm --help` lists the commands.
 ## As a library
 
 `main.bend` at the repository's root is a BendHub package (MIT):
-`import 0x2324e729258ea5021b37b97947af4c3f/main.bend as V` (bend-vmm as of
-f2a7986, x86_64 guests on KVM, per-vCPU exit counts in status json, host file calls (Fs), tagged read-only and meta shares with inode caps, LAN TSO, hibernate (in place on Linux; status json says hibernated), --balloon auto,max=PCT, EFI zboot kernels, device interrupts on the vCPU that issued the request (macOS), --pack disks, a guest reset after hibernate and resume, pack list; each publish of a change has a new hash), then `V.Vmm.run(prog, flags)` runs the VMM inside another Bend
+`import 0xb8087e59ed29660544c72d51c8fe3827/main.bend as V` (bend-vmm as of
+725a88a, x86_64 guests on KVM, per-vCPU exit counts in status json, host file calls (Fs), tagged read-only and meta shares with inode caps, LAN TSO, hibernate (in place on Linux; status json says hibernated), --balloon auto,max=PCT, EFI zboot kernels, device interrupts on the vCPU that issued the request (macOS), --pack disks, a guest reset after hibernate and resume, pack list, XZ kernels, --pmem, a connected LAN sender per peer (macOS); each publish of a change has a new hash), then `V.Vmm.run(prog, flags)` runs the VMM inside another Bend
 program: `prog` is how that program starts the VMM again (on a guest reset,
 and in a snapshot's saved command line), e.g. `["vk8s", "vmm"]`, and `flags`
 are the options above. One VM per process (the host layer's state is the
