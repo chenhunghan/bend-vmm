@@ -22,7 +22,8 @@ fills within 10 s even so, status json's kept_mib says most of it could not
 be released (16 KiB blocks only part in the balloon). Before it (macOS),
 a guest reads 384 MiB of its disk into its cache: the VMM's footprint is
 within 40 MiB of the guest RAM it holds (pages the VMM writes are charged
-twice until Hvf.ram_settle maps them again).
+twice until Hvf.ram_settle maps them again), and still is once it has
+written the disk from its cache (so are pages the VMM reads).
 """
 import hashlib, os, re, socket, subprocess, sys, time
 
@@ -273,11 +274,20 @@ if sys.platform == "darwin":
     check("boot a guest to read its disk", vm.wait("busybox shell", 60))
     vm.run("dd if=/dev/vda of=/dev/null bs=1048576 2>/dev/null")
     time.sleep(5 * slow)
-    st = ctl("status json")
-    fp = re.search(r"phys_footprint: (\d+) MB", subprocess.run(["footprint", str(vm.p.pid)], capture_output=True, text=True).stdout)
-    ram = re.search(r'"resident_mib":(\d+),"compressed_mib":(\d+)', st)
-    over = int(fp.group(1)) - int(ram.group(1)) - int(ram.group(2)) if fp and ram else -1
-    check("pages the VMM wrote are charged once (footprint over guest RAM: %d MiB)" % over, 0 <= over < 40, (fp and fp.group(0), st))
+    def over():
+        st = ctl("status json")
+        fp = re.search(r"phys_footprint: (\d+) MB", subprocess.run(["footprint", str(vm.p.pid)], capture_output=True, text=True).stdout)
+        ram = re.search(r'"resident_mib":(\d+),"compressed_mib":(\d+)', st)
+        return (int(fp.group(1)) - int(ram.group(1)) - int(ram.group(2)) if fp and ram else -1), (fp and fp.group(0), st)
+    mib, why = over()
+    check("pages the VMM wrote are charged once (footprint over guest RAM: %d MiB)" % mib, 0 <= mib < 40, why)
+    # What the guest writes stays in its cache while the disk is open.
+    vm.run("exec 3</dev/vda; dd if=/dev/urandom of=/dev/vda bs=1048576 count=384 2>/dev/null; sync")
+    time.sleep(5 * slow)
+    mib, why = over()
+    held = re.search(r'"resident_mib":(\d+)', why[1])
+    check("pages the VMM read for a disk are charged once (footprint over guest RAM: %d MiB)" % mib,
+          0 <= mib < 40 and held and int(held.group(1)) > 384, why)
     vm.end()
 
 if frag:

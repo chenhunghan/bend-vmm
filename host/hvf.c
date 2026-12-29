@@ -175,11 +175,11 @@ static uint8_t* hvf_ptr(uint64_t gpa, uint64_t len) {
 #endif
 }
 
-// Guest RAM the VMM's own threads write (macOS). A page the host writes
-// while the guest maps it is charged to the process twice (phys_footprint:
-// once for the guest's mapping, once for the VMM's), and stays so until the
-// VMM's mapping of it is replaced; the guest's own writes and the host's
-// reads are charged once. hvf_wrote marks the 16 KiB pages a write touched,
+// Guest RAM the VMM's own threads write, or read for a disk (macOS). A page
+// both sides touched is charged to the process twice (phys_footprint: once
+// for the guest's mapping, once for the VMM's), and stays so until the
+// VMM's mapping of it is replaced. What a guest writes to a disk often stays
+// in its page cache for long. hvf_wrote marks the 16 KiB pages a write touched,
 // one bit each; Hvf.ram_settle maps every marked run again onto itself (the
 // same memory, a fresh mapping: the second charge goes). hvf_ram_lock keeps
 // it apart from what replaces RAM's memory (hvf_ram_drop, Hvf.snap_rebase):
@@ -3040,7 +3040,7 @@ static int64_t hvf_iov_io(int fd, int out, off_t off, uint8_t** hva, u64* len, i
       k = hvf_file_transfer(fd, out, v, count, off, hint);
     } while (k < 0 && errno == EINTR);
     if (k >= 0 && (u64)k == total) {
-      if (!out) hvf_iov_wrote(v, count, k);
+      hvf_iov_wrote(v, count, k);
       return k;
     }
     skip = k > 0 ? k : 0;
@@ -3071,7 +3071,7 @@ static int64_t hvf_iov_io(int fd, int out, off_t off, uint8_t** hva, u64* len, i
     if (fill && got < len[i]) {
       memset(hva[i] + got, 0, len[i] - got);
     }
-    if (!out) hvf_wrote(hva[i], fill ? len[i] : got);
+    hvf_wrote(hva[i], fill ? len[i] : got);
   }
   return done;
 }
@@ -3222,7 +3222,7 @@ Term hvf_disk_copy_run(Env e, Term* f, IoWork* w) {
       k = cap0 == 0 && (errno = EINTR) ? -1 : hvf_iov_transfer(fd, out, v, count, off);
     }
     err = errno;
-    if (!out) hvf_iov_wrote(v, count, k);
+    hvf_iov_wrote(v, count, k);
     if (k >= 0 && (u64)k == want) {
       return (Term)0;
     }

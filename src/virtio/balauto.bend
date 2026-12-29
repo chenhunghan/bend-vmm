@@ -144,7 +144,7 @@ def Auto.target(+st: Stats, +target: U32) -> U32:
 
 # The clock (host/main.bend: balloon_poll) ticks every Auto.period_ms()
 # from the start. Each tick the host settles the guest RAM it wrote
-# (macOS: Hvf.ram_settle, a page the VMM writes is charged twice until its
+# (macOS: Hvf.ram_settle, a page the VMM touches is charged twice until its
 # mapping is replaced); once Auto.start_ms() passed, an automatic balloon
 # also polls. The time since the start, counted up to Auto.start_ms():
 def Auto.later(+elapsed: U32) -> U32:
